@@ -11,6 +11,7 @@
 
 extern crate proc_macro;
 
+mod intern;
 mod parse;
 mod strata;
 
@@ -21,7 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use syn::{parse_macro_input, spanned::Spanned, Expr, Ident, Lifetime, Pat, Type};
 
-use parse::{Clause, Fact, FactField, For, Program, Relation, RelationType, Rule};
+use intern::generate_adt_interning;
+use parse::{AdtDecl, Clause, Fact, FactField, For, Program, Relation, RelationType, Rule};
 use strata::Strata;
 
 /// The main macro, which lets you write a Datalog program declaratively.
@@ -270,12 +272,14 @@ pub fn crepe(input: TokenStream) -> TokenStream {
     let program = parse_macro_input!(input as Program);
     let context = Context::new(program);
 
+    let adt_decls = make_adt_decls(&context);
     let struct_decls = make_struct_decls(&context);
     let runtime_decl = make_runtime_decl(&context);
     let runtime_impl = make_runtime_impl(&context);
 
     let expanded = quote! {
         #struct_decls
+        #adt_decls
         #runtime_decl
         #runtime_impl
     };
@@ -295,6 +299,8 @@ struct Context {
     rels_intermediate: HashMap<String, Relation>,
     rules: Vec<Rule>,
     strata: Strata,
+    /// ADT declarations for subfact closure support
+    adts: HashMap<String, AdtDecl>,
 }
 
 impl Context {
@@ -419,6 +425,10 @@ impl Context {
             });
         });
 
+        // Keep a copy of relation names for ADT validation
+        let rel_name_strings: HashSet<String> =
+            rel_names.iter().map(|n| n.to_string()).collect();
+
         // Now we can stratify the relations
         let strata = Strata::new(rel_names, dependencies);
 
@@ -450,6 +460,25 @@ impl Context {
         // out when we actually generate the runtime code, since that's
         // context-sensitive logic.
         let rules = program.rules;
+
+        // Process ADT declarations
+        let mut adts = HashMap::new();
+        for adt in program.adts {
+            let name = adt.name.to_string();
+            if adts.contains_key(&name) {
+                abort!(adt.name.span(), "Duplicate ADT name: {}", name);
+            }
+            // Validate that ADT variants don't conflict with relation names
+            if rel_name_strings.contains(&name) {
+                abort!(
+                    adt.name.span(),
+                    "ADT name '{}' conflicts with a relation name",
+                    name
+                );
+            }
+            adts.insert(name, adt);
+        }
+
         Self {
             has_input_lifetime,
             rels_input,
@@ -458,6 +487,7 @@ impl Context {
             rels_intermediate,
             rules,
             strata,
+            adts,
         }
     }
 
@@ -473,6 +503,87 @@ impl Context {
             .values()
             .chain(self.rels_intermediate.values())
             .chain(self.rels_output.values())
+    }
+
+    /// Check if a type name corresponds to a declared ADT.
+    #[allow(dead_code)]
+    fn get_adt(&self, name: &str) -> Option<&AdtDecl> {
+        self.adts.get(name)
+    }
+
+    /// Check if a type is an ADT or an ADT ID type.
+    fn is_adt_type(&self, ty: &Type) -> Option<&AdtDecl> {
+        if let Type::Path(type_path) = ty {
+            if type_path.qself.is_none() {
+                if let Some(segment) = type_path.path.segments.last() {
+                    let name = segment.ident.to_string();
+                    // Check for AdtName or AdtNameId
+                    if let Some(adt) = self.adts.get(&name) {
+                        return Some(adt);
+                    }
+                    // Check for AdtNameId -> get the base AdtName
+                    if name.ends_with("Id") {
+                        let base_name = &name[..name.len() - 2];
+                        if let Some(adt) = self.adts.get(base_name) {
+                            return Some(adt);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Check if any relation contains ADT fields.
+    #[allow(dead_code)]
+    fn has_adt_relations(&self) -> bool {
+        self.all_relations().any(|rel| {
+            rel.fields.iter().any(|field| self.is_adt_type(&field.ty).is_some())
+        })
+    }
+
+    /// Transform a type, replacing ADT types with their ID types.
+    /// For example, `Expr` becomes `ExprId`.
+    fn transform_adt_type(&self, ty: &Type) -> proc_macro2::TokenStream {
+        if let Type::Path(type_path) = ty {
+            if type_path.qself.is_none() {
+                if let Some(segment) = type_path.path.segments.last() {
+                    let name = segment.ident.to_string();
+                    if self.adts.contains_key(&name) {
+                        let id_name = format_ident!("{}Id", name);
+                        return quote! { #id_name };
+                    }
+                }
+            }
+        }
+        quote! { #ty }
+    }
+
+    /// Get the user-facing type for a field.
+    /// ADT types are returned as-is (user writes `Term`, not `TermBuilder`).
+    fn user_facing_type(&self, ty: &Type) -> proc_macro2::TokenStream {
+        // ADT types are used directly by users (Term with Box<Term> for recursive)
+        quote! { #ty }
+    }
+
+    /// Check if a type is an ADT type (returns the ADT name if so).
+    fn get_adt_name(&self, ty: &Type) -> Option<String> {
+        if let Type::Path(type_path) = ty {
+            if type_path.qself.is_none() {
+                if let Some(segment) = type_path.path.segments.last() {
+                    let name = segment.ident.to_string();
+                    if self.adts.contains_key(&name) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Check if a relation has any ADT fields.
+    fn relation_has_adt_fields(&self, relation: &Relation) -> bool {
+        relation.fields.iter().any(|field| self.get_adt_name(&field.ty).is_some())
     }
 }
 
@@ -493,7 +604,7 @@ impl Index {
         Ident::new(&self.to_string(), self.name.span())
     }
 
-    fn key_type<'a>(&self, context: &'a Context) -> Vec<&'a Type> {
+    fn key_type(&self, context: &Context) -> Vec<proc_macro2::TokenStream> {
         let rel = context
             .get_relation(&self.name.to_string())
             .expect("could not find relation of index name");
@@ -501,7 +612,7 @@ impl Index {
             .iter()
             .zip(rel.fields.iter())
             .filter_map(|(mode, field)| match mode {
-                IndexMode::Bound => Some(&field.ty),
+                IndexMode::Bound => Some(context.transform_adt_type(&field.ty)),
                 IndexMode::Free => None,
             })
             .collect()
@@ -533,6 +644,14 @@ impl Display for Index {
     }
 }
 
+fn make_adt_decls(context: &Context) -> proc_macro2::TokenStream {
+    context
+        .adts
+        .values()
+        .map(|adt| generate_adt_interning(adt))
+        .collect()
+}
+
 fn make_struct_decls(context: &Context) -> proc_macro2::TokenStream {
     context
         .all_relations()
@@ -543,7 +662,19 @@ fn make_struct_decls(context: &Context) -> proc_macro2::TokenStream {
             let name = &relation.name;
             let generics = &relation.generics;
             let semi_token = &relation.semi_token;
-            let fields = &relation.fields;
+
+            // Transform field types: replace ADT types with their ID types
+            let transformed_fields: Vec<_> = relation
+                .fields
+                .iter()
+                .map(|field| {
+                    let field_vis = &field.vis;
+                    let field_attrs = &field.attrs;
+                    let transformed_ty = context.transform_adt_type(&field.ty);
+                    quote! { #(#field_attrs)* #field_vis #transformed_ty }
+                })
+                .collect();
+
             quote_spanned! {name.span()=>
                 #[derive(
                     ::core::marker::Copy,
@@ -553,14 +684,15 @@ fn make_struct_decls(context: &Context) -> proc_macro2::TokenStream {
                     ::core::hash::Hash,
                 )]
                 #(#attrs)*
-                #vis #struct_token #name #generics (#fields)#semi_token
+                #vis #struct_token #name #generics (#(#transformed_fields),*)#semi_token
             }
         })
         .collect()
 }
 
 fn make_runtime_decl(context: &Context) -> proc_macro2::TokenStream {
-    let fields: proc_macro2::TokenStream = context
+    // Input relation storage fields
+    let input_fields: proc_macro2::TokenStream = context
         .rels_input
         .values()
         .map(|relation| {
@@ -572,13 +704,31 @@ fn make_runtime_decl(context: &Context) -> proc_macro2::TokenStream {
         })
         .collect();
 
+    // Intern pool fields for ADTs
+    let pool_fields: proc_macro2::TokenStream = context
+        .adts
+        .values()
+        .map(|adt| {
+            let name = &adt.name;
+            let id_name = format_ident!("{}Id", name);
+            let pool_name = format_ident!("__{}InternPool", name);
+            let pool_field = format_ident!("__{}_pool", to_lowercase(name));
+            let subfact_field = format_ident!("__{}_subfacts", to_lowercase(name));
+            quote! {
+                #pool_field: #pool_name,
+                #subfact_field: ::std::vec::Vec<#id_name>,
+            }
+        })
+        .collect();
+
     let generics_decl = generic_params_decl(context);
 
     quote! {
         /// The Crepe runtime generated from a Datalog program.
         #[derive(::core::default::Default)]
         pub struct Crepe #generics_decl {
-            #fields
+            #input_fields
+            #pool_fields
         }
     }
 }
@@ -606,35 +756,124 @@ fn make_extend(context: &Context) -> proc_macro2::TokenStream {
         .rels_input
         .values()
         .map(|relation| {
-            let rel_ty = relation_type(relation, LifetimeUsage::Item);
+            let rel_name = &relation.name;
             let generics_decl = generic_params_decl(context);
             let generics_args = generic_params_args(context);
             let lower = to_lowercase(&relation.name);
 
-            // For the reference impl, we need to add the lifetime to the existing generics
-            let ref_impl_generics = {
-                let mut items = vec![quote! { 'a }];
-                for tp in collect_generic_params(context) {
-                    items.push(merge_bounds_with_required(tp));
-                }
-                format_generics(items)
-            };
+            // Check if this relation has ADT fields
+            if context.relation_has_adt_fields(relation) {
+                // For single-field ADT relations, accept just the ADT type (not a tuple)
+                // For multi-field relations, use a tuple
+                let num_fields = relation.fields.len();
 
-            quote! {
-                impl #generics_decl ::core::iter::Extend<#rel_ty> for Crepe #generics_args {
-                    fn extend<__I>(&mut self, iter: __I)
-                    where
-                        __I: ::core::iter::IntoIterator<Item = #rel_ty>,
-                    {
-                        self.#lower.extend(iter);
+                if num_fields == 1 && context.get_adt_name(&relation.fields[0].ty).is_some() {
+                    // Single ADT field - accept the ADT type directly
+                    let adt_name = context.get_adt_name(&relation.fields[0].ty).unwrap();
+                    let adt_type = &relation.fields[0].ty;
+                    let converter = format_ident!("__intern_{}", adt_name.to_lowercase());
+                    let pool_field = format_ident!("__{}_pool", adt_name.to_lowercase());
+                    let subfact_field = format_ident!("__{}_subfacts", adt_name.to_lowercase());
+
+                    quote! {
+                        impl #generics_decl ::core::iter::Extend<#adt_type> for Crepe #generics_args {
+                            fn extend<__I>(&mut self, iter: __I)
+                            where
+                                __I: ::core::iter::IntoIterator<Item = #adt_type>,
+                            {
+                                for __input in iter {
+                                    let mut __subfacts = ::std::collections::HashSet::new();
+                                    let __id = #converter(&mut self.#pool_field, &mut __subfacts, __input);
+                                    self.#subfact_field.extend(__subfacts);
+                                    let __converted = #rel_name(__id);
+                                    self.#lower.push(__converted);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Multi-field or mixed - use tuple input
+                    let user_field_types: Vec<_> = relation
+                        .fields
+                        .iter()
+                        .map(|field| context.user_facing_type(&field.ty))
+                        .collect();
+
+                    let field_conversions: Vec<_> = relation
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, field)| {
+                            let idx = syn::Index::from(i);
+                            if let Some(adt_name) = context.get_adt_name(&field.ty) {
+                                let converter = format_ident!("__intern_{}", adt_name.to_lowercase());
+                                let pool_field = format_ident!("__{}_pool", adt_name.to_lowercase());
+                                let subfact_field = format_ident!("__{}_subfacts", adt_name.to_lowercase());
+                                quote! {
+                                    {
+                                        let mut __subfacts = ::std::collections::HashSet::new();
+                                        let __id = #converter(&mut self.#pool_field, &mut __subfacts, __input.#idx);
+                                        self.#subfact_field.extend(__subfacts);
+                                        __id
+                                    }
+                                }
+                            } else {
+                                quote! { __input.#idx }
+                            }
+                        })
+                        .collect();
+
+                    // Tuple type with trailing comma for single element
+                    let user_input_type = if num_fields == 1 {
+                        let ty = &user_field_types[0];
+                        quote! { (#ty,) }
+                    } else {
+                        quote! { (#(#user_field_types),*) }
+                    };
+
+                    quote! {
+                        impl #generics_decl ::core::iter::Extend<#user_input_type> for Crepe #generics_args {
+                            fn extend<__I>(&mut self, iter: __I)
+                            where
+                                __I: ::core::iter::IntoIterator<Item = #user_input_type>,
+                            {
+                                for __input in iter {
+                                    let __converted = #rel_name(#(#field_conversions),*);
+                                    self.#lower.push(__converted);
+                                }
+                            }
+                        }
                     }
                 }
-                impl #ref_impl_generics ::core::iter::Extend<&'a #rel_ty> for Crepe #generics_args {
-                    fn extend<__I>(&mut self, iter: __I)
-                    where
-                        __I: ::core::iter::IntoIterator<Item = &'a #rel_ty>,
-                    {
-                        self.extend(iter.into_iter().copied());
+            } else {
+                // No ADT fields - simple pass-through
+                let rel_ty = relation_type(relation, LifetimeUsage::Item);
+
+                // For the reference impl, we need to add the lifetime to the existing generics
+                let ref_impl_generics = {
+                    let mut items = vec![quote! { 'a }];
+                    for tp in collect_generic_params(context) {
+                        items.push(merge_bounds_with_required(tp));
+                    }
+                    format_generics(items)
+                };
+
+                quote! {
+                    impl #generics_decl ::core::iter::Extend<#rel_ty> for Crepe #generics_args {
+                        fn extend<__I>(&mut self, iter: __I)
+                        where
+                            __I: ::core::iter::IntoIterator<Item = #rel_ty>,
+                        {
+                            self.#lower.extend(iter);
+                        }
+                    }
+                    impl #ref_impl_generics ::core::iter::Extend<&'a #rel_ty> for Crepe #generics_args {
+                        fn extend<__I>(&mut self, iter: __I)
+                        where
+                            __I: ::core::iter::IntoIterator<Item = &'a #rel_ty>,
+                        {
+                            self.extend(iter.into_iter().copied());
+                        }
                     }
                 }
             }
@@ -738,6 +977,24 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
     };
 
     let initialize = {
+        // Move intern pools and subfacts from self (filled during extend)
+        let init_adts = context.adts.values().map(|adt| {
+            let name = &adt.name;
+            let id_name = format_ident!("{}Id", name);
+            let pool_var = format_ident!("__{}_pool", to_lowercase(name));
+            let subfact_var = format_ident!("__{}_subfacts", to_lowercase(name));
+            let self_pool_field = format_ident!("__{}_pool", to_lowercase(name));
+            let self_subfact_field = format_ident!("__{}_subfacts", to_lowercase(name));
+
+            quote! {
+                // Move the pool from self (it was filled during extend)
+                let mut #pool_var = self.#self_pool_field;
+                // Convert subfacts from Vec to HashSet
+                let mut #subfact_var: ::std::collections::HashSet<#id_name, CrepeHasher> =
+                    self.#self_subfact_field.into_iter().collect();
+            }
+        });
+
         let init_rels = context.all_relations().map(|rel| {
             let rel_ty = relation_type(rel, LifetimeUsage::Local);
             let lower = to_lowercase(&rel.name);
@@ -766,13 +1023,31 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
             }
         });
         let load_inputs = context.rels_input.values().map(|rel| {
+            let rel_name = &rel.name;
             let lower = to_lowercase(&rel.name);
             let var_update = format_ident!("__{}_update", lower);
+
+            // Check if this is a single-field ADT relation that should get subfact closure
+            if rel.fields.len() == 1 {
+                if let Some(adt_name) = context.get_adt_name(&rel.fields[0].ty) {
+                    let subfact_var = format_ident!("__{}_subfacts", adt_name.to_lowercase());
+                    // For ADT relations, add all subfacts too (subfact closure)
+                    return quote! {
+                        #var_update.extend(self.#lower);
+                        // Also add all subfacts from this ADT type (subfact closure)
+                        for __subfact_id in &#subfact_var {
+                            #var_update.insert(#rel_name(*__subfact_id));
+                        }
+                    };
+                }
+            }
+
             quote! {
                 #var_update.extend(self.#lower);
             }
         });
-        init_rels
+        init_adts
+            .chain(init_rels)
             .chain(init_indices)
             .chain(load_inputs)
             .collect::<proc_macro2::TokenStream>()
@@ -850,7 +1125,7 @@ fn make_stratum(
         .rules
         .iter()
         .filter(|rule| stratum.contains(&rule.goal.relation))
-        .map(|rule| make_rule(rule, &stratum, indices))
+        .map(|rule| make_rule(context, rule, &stratum, indices))
         .collect();
 
     let set_update_to_new: proc_macro2::TokenStream = current_rels
@@ -931,6 +1206,7 @@ fn make_updates(
 }
 
 fn make_rule(
+    context: &Context,
     rule: &Rule,
     stratum: &HashSet<&Ident>,
     indices: &mut HashSet<Index>,
@@ -971,7 +1247,7 @@ fn make_rule(
             .clauses
             .iter()
             .cloned()
-            .map(|clause| make_clause(clause, false, &mut datalog_vars, indices))
+            .map(|clause| make_clause(context, clause, false, &mut datalog_vars, indices))
             .collect();
         let eval_loop = fragments.into_iter().rev().fold(goal, |x, f| f(x));
         quote! {
@@ -991,7 +1267,7 @@ fn make_rule(
                 .cloned()
                 .enumerate()
                 .map(|(i, clause)| {
-                    make_clause(clause, update_position == i, &mut datalog_vars, indices)
+                    make_clause(context, clause, update_position == i, &mut datalog_vars, indices)
                 })
                 .collect();
             let eval_loop = fragments.into_iter().rev().fold(goal.clone(), |x, f| f(x));
@@ -1002,11 +1278,14 @@ fn make_rule(
 }
 
 fn make_clause(
+    context: &Context,
     clause: Clause,
     only_update: bool,
     datalog_vars: &mut HashSet<String>,
     indices: &mut HashSet<Index>,
 ) -> Box<QuoteWrapper> {
+    // Ignore context for now until we fully implement ADT pattern matching
+    let _ = context;
     match clause {
         Clause::Fact(fact) => {
             let name = &fact.relation;
@@ -1192,6 +1471,77 @@ fn is_datalog_var(expr: &Expr) -> Option<Ident> {
         }
         _ => None,
     }
+}
+
+/// Information about an ADT pattern match extracted from an expression.
+/// For example, `Expr::Var(name)` extracts to AdtPattern { adt_name: "Expr", variant: "Var", fields: [name] }
+#[derive(Clone)]
+#[allow(dead_code)]
+struct AdtPattern {
+    /// The ADT type name (e.g., "Expr")
+    adt_name: Ident,
+    /// The variant name (e.g., "Var")
+    variant_name: Ident,
+    /// The field expressions/patterns
+    fields: Vec<Expr>,
+}
+
+/// Check if an expression is an ADT pattern (like `Expr::Var(x)` or `Expr::App(e1, e2)`).
+/// Returns the ADT name, variant name, and field expressions if it matches.
+#[allow(dead_code)]
+fn extract_adt_pattern(expr: &Expr) -> Option<AdtPattern> {
+    use syn::{ExprCall, ExprPath};
+
+    match expr {
+        // Handle Expr::Variant(fields...) which parses as a Call expression
+        Expr::Call(ExprCall { func, args, .. }) => {
+            // The function should be a path like Expr::Var
+            if let Expr::Path(ExprPath { path, qself: None, .. }) = func.as_ref() {
+                if path.segments.len() == 2 {
+                    let adt_name = path.segments[0].ident.clone();
+                    let variant_name = path.segments[1].ident.clone();
+
+                    // Check if ADT name starts with capital letter
+                    if adt_name.to_string().chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                        return Some(AdtPattern {
+                            adt_name,
+                            variant_name,
+                            fields: args.iter().cloned().collect(),
+                        });
+                    }
+                }
+            }
+            None
+        }
+        // Handle unit variants like Expr::Nil (parsed as a path)
+        Expr::Path(ExprPath { path, qself: None, .. }) => {
+            if path.segments.len() == 2 {
+                let adt_name = path.segments[0].ident.clone();
+                let variant_name = path.segments[1].ident.clone();
+
+                // Check if ADT name starts with capital letter
+                if adt_name.to_string().chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    return Some(AdtPattern {
+                        adt_name,
+                        variant_name,
+                        fields: Vec::new(),
+                    });
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract all datalog variable names from an ADT pattern's fields.
+#[allow(dead_code)]
+fn adt_pattern_datalog_vars(pattern: &AdtPattern) -> Vec<Ident> {
+    pattern
+        .fields
+        .iter()
+        .filter_map(|expr| is_datalog_var(expr))
+        .collect()
 }
 
 /// Visits a pattern in `ExprLet` position, returning all Datalog variables that

@@ -4,24 +4,105 @@ use quote::{quote, ToTokens};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
-    parenthesized, parse_quote, token, Attribute, Expr, ExprLet, Field, Generics, Ident, Pat,
-    Result, Token, Visibility,
+    braced, parenthesized, parse_quote, token, Attribute, Expr, ExprLet, Field, Generics, Ident,
+    Pat, Result, Token, Type, Visibility,
 };
 
 #[derive(Clone)]
 pub struct Program {
     pub relations: Vec<Relation>,
     pub rules: Vec<Rule>,
+    pub adts: Vec<AdtDecl>,
+}
+
+/// An ADT (Algebraic Data Type) declaration for subfact closure support.
+/// Syntax: `@adt enum Name { Variant1(Type1, Type2), Variant2(Type3), ... }`
+#[derive(Clone)]
+pub struct AdtDecl {
+    pub attrs: Vec<Attribute>,
+    pub visibility: Visibility,
+    pub enum_token: Token![enum],
+    pub name: Ident,
+    pub generics: Generics,
+    pub _brace_token: token::Brace,
+    pub variants: Punctuated<AdtVariant, Token![,]>,
+}
+
+/// A single variant of an ADT enum.
+/// Syntax: `VariantName(Type1, Type2, ...)` or `VariantName` (unit variant)
+#[derive(Clone)]
+pub struct AdtVariant {
+    pub attrs: Vec<Attribute>,
+    pub name: Ident,
+    pub fields: Option<AdtVariantFields>,
+}
+
+/// The fields of an ADT variant (tuple-style only for now).
+#[derive(Clone)]
+pub struct AdtVariantFields {
+    pub _paren_token: token::Paren,
+    pub fields: Punctuated<Type, Token![,]>,
+}
+
+impl Parse for AdtDecl {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let _: Token![@] = input.parse()?;
+        let _adt_ident: Ident = input.parse()?; // consume "adt"
+        let content;
+        #[allow(clippy::mixed_read_write_in_expression)]
+        Ok(Self {
+            attrs: input.call(Attribute::parse_outer)?,
+            visibility: input.parse()?,
+            enum_token: input.parse()?,
+            name: input.parse()?,
+            generics: input.parse()?,
+            _brace_token: braced!(content in input),
+            variants: content.parse_terminated(AdtVariant::parse, Token![,])?,
+        })
+    }
+}
+
+impl Parse for AdtVariant {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let name: Ident = input.parse()?;
+
+        let fields = if input.peek(token::Paren) {
+            let content;
+            Some(AdtVariantFields {
+                _paren_token: parenthesized!(content in input),
+                fields: content.parse_terminated(Type::parse, Token![,])?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self { attrs, name, fields })
+    }
 }
 
 impl Parse for Program {
     fn parse(input: ParseStream) -> Result<Self> {
         let mut relations: Vec<Relation> = Vec::new();
         let mut rules: Vec<Rule> = Vec::new();
+        let mut adts: Vec<AdtDecl> = Vec::new();
 
         while !input.is_empty() {
             let lookahead = input.lookahead1();
-            if lookahead.peek(Token![@]) || lookahead.peek(Token![struct]) {
+            if lookahead.peek(Token![@]) {
+                // Peek ahead to see if this is @adt or @input/@output
+                let fork = input.fork();
+                let _: Token![@] = fork.parse()?;
+                let attr: Ident = fork.parse()?;
+
+                if attr == "adt" {
+                    // Parse @adt enum declaration
+                    adts.push(input.parse()?);
+                } else {
+                    // Parse @input or @output relation
+                    relations.push(input.parse()?);
+                }
+            } else if lookahead.peek(Token![struct]) {
                 relations.push(input.parse()?);
             } else if lookahead.peek(Ident) {
                 rules.push(input.parse()?);
@@ -30,7 +111,11 @@ impl Parse for Program {
             }
         }
 
-        Ok(Self { relations, rules })
+        Ok(Self {
+            relations,
+            rules,
+            adts,
+        })
     }
 }
 
@@ -70,14 +155,26 @@ impl Relation {
     }
 }
 
+fn is_adt_attribute(attribute: Option<Ident>) -> (bool, Option<Ident>) {
+    match attribute {
+        Some(ident) => (ident == "adt", Some(ident)),
+        None => (false, None),
+    }
+}
 impl Parse for Relation {
     fn parse(input: ParseStream) -> Result<Self> {
-        let attribute = if input.peek(Token![@]) {
+        let attribute_raw = if input.peek(Token![@]) {
             let _: Token![@] = input.parse()?; // @
             Some(input.parse()?) // Ident
         } else {
             None
         };
+        // If the attribute is "adt", throw an error
+        let (is_adt, attribute) = is_adt_attribute(attribute_raw);
+        if is_adt {
+
+            return Err(input.error("adt is not a valid relation type"));
+        }
         let content;
         #[allow(clippy::mixed_read_write_in_expression)]
         Ok(Self {
