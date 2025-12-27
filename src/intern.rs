@@ -293,6 +293,80 @@ pub fn make_term_to_interned(adt: &AdtDecl) -> TokenStream {
     }
 }
 
+/// Generates a function to convert from an interned ID back into the user-facing ADT value.
+/// This is primarily used to support `@output @adt enum ...`.
+pub fn make_unintern_function(adt: &AdtDecl) -> TokenStream {
+    let name = &adt.name;
+    let id_name = format_ident!("{}Id", name);
+    let interned_name = format_ident!("__{}Interned", name);
+    let pool_name = format_ident!("__{}InternPool", name);
+    let unintern_name = format_ident!("__unintern_{}", to_lowercase(name));
+    let generics = &adt.generics;
+
+    let where_clause = if adt.generics.type_params().next().is_some() {
+        let type_params = adt.generics.type_params();
+        quote! {
+            where #(#type_params: ::core::hash::Hash + ::core::cmp::Eq + ::core::clone::Clone),*
+        }
+    } else {
+        quote! {}
+    };
+
+    let match_arms: Vec<_> = adt
+        .variants
+        .iter()
+        .map(|variant| {
+            let variant_name = &variant.name;
+            if let Some(ref fields) = variant.fields {
+                let field_count = fields.fields.len();
+                let field_names: Vec<_> = (0..field_count)
+                    .map(|i| format_ident!("__field_{}", i))
+                    .collect();
+
+                let rebuilt_fields: Vec<_> = fields
+                    .fields
+                    .iter()
+                    .zip(field_names.iter())
+                    .map(|(ty, field_name)| {
+                        if is_self_reference(ty, name) {
+                            quote! { ::std::boxed::Box::new(#unintern_name(pool, #field_name, memo)) }
+                        } else {
+                            quote! { (#field_name).clone() }
+                        }
+                    })
+                    .collect();
+
+                quote! {
+                    &#interned_name::#variant_name(#(#field_names),*) => {
+                        #name::#variant_name(#(#rebuilt_fields),*)
+                    }
+                }
+            } else {
+                quote! {
+                    &#interned_name::#variant_name => #name::#variant_name
+                }
+            }
+        })
+        .collect();
+
+    quote! {
+        fn #unintern_name #generics(
+            pool: &#pool_name #generics,
+            id: #id_name,
+            memo: &mut ::std::collections::HashMap<#id_name, #name #generics>,
+        ) -> #name #generics #where_clause {
+            if let Some(v) = memo.get(&id) {
+                return v.clone();
+            }
+            let value = match pool.get(id) {
+                #(#match_arms),*,
+            };
+            memo.insert(id, value.clone());
+            value
+        }
+    }
+}
+
 /// Check if a type is a self-reference (the same as the ADT name).
 fn is_self_reference(ty: &syn::Type, adt_name: &Ident) -> bool {
     match ty {
@@ -321,6 +395,7 @@ pub fn generate_adt_interning(adt: &AdtDecl) -> TokenStream {
     let interned_enum = make_interned_adt_enum(adt); // Internal __TermInterned with TermId
     let pool = make_intern_pool(adt);
     let converter = make_term_to_interned(adt);  // Convert Term -> TermId
+    let unintern = make_unintern_function(adt);
 
     quote! {
         #id_type
@@ -328,6 +403,7 @@ pub fn generate_adt_interning(adt: &AdtDecl) -> TokenStream {
         #interned_enum
         #pool
         #converter
+        #unintern
     }
 }
 

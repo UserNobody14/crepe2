@@ -301,6 +301,12 @@ struct Context {
     strata: Strata,
     /// ADT declarations for subfact closure support
     adts: HashMap<String, AdtDecl>,
+    /// ADTs in source order (important for allowing later ADTs to reference earlier `*Id` types).
+    adt_order: Vec<String>,
+    /// ADTs tagged as @input @adt
+    adts_input: Vec<Ident>,
+    /// ADTs tagged as @output @adt
+    adts_output: Vec<Ident>,
 }
 
 impl Context {
@@ -372,9 +378,28 @@ impl Context {
         // relations declared with incorrect arity.
         //
         // Also generate dependency edges between relations for stratification.
+        let adt_name_strings: HashSet<String> = program
+            .adts
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect();
         let mut dependencies = HashSet::new();
-        let check = |fact: &Fact| {
+        let check_clause_fact = |fact: &Fact| {
             let name = fact.relation.to_string();
+            if adt_name_strings.contains(&name) {
+                // ADT-as-relation pseudo facts must have arity 1.
+                if fact.fields.len() != 1 {
+                    abort!(
+                        fact.relation.span(),
+                        "ADT '{}' used as a fact must have arity 1 (e.g. {}(id) or {}({}::Variant(...))).",
+                        name,
+                        name,
+                        name,
+                        name
+                    );
+                }
+                return;
+            }
             if !rel_names.contains(&fact.relation) {
                 abort!(
                     fact.relation.span(),
@@ -397,8 +422,23 @@ impl Context {
                 );
             }
         };
+        let check_goal = |goal: &Fact| {
+            let name = goal.relation.to_string();
+            if adt_name_strings.contains(&name) {
+                abort!(
+                    goal.relation.span(),
+                    "ADT '{}' cannot appear as the goal of a rule. Use `!{}::Variant(...)` to create subfacts, \
+                     or tag the ADT as `@output @adt` to retrieve it.",
+                    name,
+                    name
+                );
+            }
+            // Reuse clause checker (for arity and existence) for real relations.
+            check_clause_fact(goal);
+        };
+
         program.rules.iter().for_each(|rule| {
-            check(&rule.goal);
+            check_goal(&rule.goal);
             if rels_input.contains_key(&rule.goal.relation.to_string()) {
                 abort!(
                     rule.goal.relation.span(),
@@ -415,12 +455,15 @@ impl Context {
                         abort!(token.span(), "Cannot have `ref` in goal atom of rule.")
                     }
                     FactField::Expr(_) => (),
+                    FactField::SubfactRef(_, _) => (),
                 }
             }
             rule.clauses.iter().for_each(|clause| {
                 if let Clause::Fact(fact) = clause {
-                    check(fact);
-                    dependencies.insert((&rule.goal.relation, &fact.relation));
+                    check_clause_fact(fact);
+                    if !adt_name_strings.contains(&fact.relation.to_string()) {
+                        dependencies.insert((&rule.goal.relation, &fact.relation));
+                    }
                 }
             });
         });
@@ -438,6 +481,13 @@ impl Context {
             for clause in &rule.clauses {
                 if let Clause::Fact(fact) = clause {
                     if fact.negate.is_some() {
+                        if adt_name_strings.contains(&fact.relation.to_string()) {
+                            abort!(
+                                fact.relation.span(),
+                                "Negation over ADT subfacts ('!{}(...)') is not supported.",
+                                fact.relation
+                            );
+                        }
                         let fact_stratum = strata.find_relation(&fact.relation);
                         if goal_stratum == fact_stratum {
                             abort!(
@@ -463,6 +513,9 @@ impl Context {
 
         // Process ADT declarations
         let mut adts = HashMap::new();
+        let mut adts_input: Vec<Ident> = Vec::new();
+        let mut adts_output: Vec<Ident> = Vec::new();
+        let mut adt_order: Vec<String> = Vec::new();
         for adt in program.adts {
             let name = adt.name.to_string();
             if adts.contains_key(&name) {
@@ -476,7 +529,56 @@ impl Context {
                     name
                 );
             }
+
+            if let Some(io) = &adt.io_attribute {
+                if io == "input" {
+                    adts_input.push(adt.name.clone());
+                } else if io == "output" {
+                    adts_output.push(adt.name.clone());
+                } else {
+                    abort!(io.span(), "Invalid ADT tag @{}, expected '@input' or '@output'", io);
+                }
+            }
+
+            adt_order.push(name.clone());
             adts.insert(name, adt);
+        }
+
+        // Avoid confusing/overlapping input modes:
+        // If an ADT is tagged @input @adt, disallow also having an @input single-field relation of that ADT,
+        // because both would try to provide an `Extend<Adt>` impl (and the semantics would be ambiguous).
+        let type_adt_name = |ty: &Type| -> Option<String> {
+            if let Type::Path(type_path) = ty {
+                if type_path.qself.is_none() {
+                    if let Some(segment) = type_path.path.segments.last() {
+                        let name = segment.ident.to_string();
+                        if adts.contains_key(&name) {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let mut adt_single_input_rel: HashSet<String> = HashSet::new();
+        for rel in rels_input.values() {
+            if rel.fields.len() == 1 {
+                if let Some(adt_name) = type_adt_name(&rel.fields[0].ty) {
+                    adt_single_input_rel.insert(adt_name);
+                }
+            }
+        }
+        for adt_name in &adts_input {
+            if adt_single_input_rel.contains(&adt_name.to_string()) {
+                abort!(
+                    adt_name.span(),
+                    "ADT '{}' is tagged @input @adt, but there is also an @input single-field relation of this ADT. \
+                     Use only one input mechanism (either `@input @adt enum {}` or `@input struct Rel({});`).",
+                    adt_name,
+                    adt_name,
+                    adt_name
+                );
+            }
         }
 
         Self {
@@ -488,6 +590,9 @@ impl Context {
             rules,
             strata,
             adts,
+            adt_order,
+            adts_input,
+            adts_output,
         }
     }
 
@@ -646,9 +751,12 @@ impl Display for Index {
 
 fn make_adt_decls(context: &Context) -> proc_macro2::TokenStream {
     context
-        .adts
-        .values()
-        .map(|adt| generate_adt_interning(adt))
+        .adt_order
+        .iter()
+        .map(|name| {
+            let adt = context.adts.get(name).expect("ADT should exist");
+            generate_adt_interning(adt)
+        })
         .collect()
 }
 
@@ -706,9 +814,10 @@ fn make_runtime_decl(context: &Context) -> proc_macro2::TokenStream {
 
     // Intern pool fields for ADTs
     let pool_fields: proc_macro2::TokenStream = context
-        .adts
-        .values()
-        .map(|adt| {
+        .adt_order
+        .iter()
+        .map(|name| {
+            let adt = context.adts.get(name).expect("ADT should exist");
             let name = &adt.name;
             let id_name = format_ident!("{}Id", name);
             let pool_name = format_ident!("__{}InternPool", name);
@@ -752,10 +861,31 @@ fn make_runtime_impl(context: &Context) -> proc_macro2::TokenStream {
 }
 
 fn make_extend(context: &Context) -> proc_macro2::TokenStream {
-    context
-        .rels_input
-        .values()
-        .map(|relation| {
+    let adt_builders = context.adts_input.iter().map(|adt_name| {
+        let generics_decl = generic_params_decl(context);
+        let generics_args = generic_params_args(context);
+        let lower = adt_name.to_string().to_lowercase();
+        let converter = format_ident!("__intern_{}", lower);
+        let pool_field = format_ident!("__{}_pool", lower);
+        let subfact_field = format_ident!("__{}_subfacts", lower);
+        quote! {
+            impl #generics_decl ::core::iter::Extend<#adt_name> for Crepe #generics_args {
+                fn extend<__I>(&mut self, iter: __I)
+                where
+                    __I: ::core::iter::IntoIterator<Item = #adt_name>,
+                {
+                    for __input in iter {
+                        let mut __subfacts = ::std::collections::HashSet::new();
+                        let _ = #converter(&mut self.#pool_field, &mut __subfacts, __input);
+                        self.#subfact_field.extend(__subfacts);
+                    }
+                }
+            }
+        }
+    });
+
+    adt_builders
+        .chain(context.rels_input.values().map(|relation| {
             let rel_name = &relation.name;
             let generics_decl = generic_params_decl(context);
             let generics_args = generic_params_args(context);
@@ -877,7 +1007,7 @@ fn make_extend(context: &Context) -> proc_macro2::TokenStream {
                     }
                 }
             }
-        })
+        }))
         .collect()
 }
 
@@ -964,7 +1094,7 @@ fn make_extend(context: &Context) -> proc_macro2::TokenStream {
 fn make_run(context: &Context) -> proc_macro2::TokenStream {
     let mut indices: HashSet<Index> = HashSet::new();
 
-    let main_loops = {
+        let main_loops = {
         let mut loop_wrappers = Vec::new();
         for stratum in context.strata.iter() {
             loop_wrappers.push(make_stratum(context, stratum, &mut indices));
@@ -978,7 +1108,8 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
 
     let initialize = {
         // Move intern pools and subfacts from self (filled during extend)
-        let init_adts = context.adts.values().map(|adt| {
+        let init_adts = context.adt_order.iter().map(|name| {
+            let adt = context.adts.get(name).expect("ADT should exist");
             let name = &adt.name;
             let id_name = format_ident!("{}Id", name);
             let pool_var = format_ident!("__{}_pool", to_lowercase(name));
@@ -1035,8 +1166,8 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
                     return quote! {
                         #var_update.extend(self.#lower);
                         // Also add all subfacts from this ADT type (subfact closure)
-                        for __subfact_id in &#subfact_var {
-                            #var_update.insert(#rel_name(*__subfact_id));
+                        for &__subfact_id in #subfact_var.iter() {
+                            #var_update.insert(#rel_name(__subfact_id));
                         }
                     };
                 }
@@ -1054,12 +1185,42 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
     };
 
     let output = {
-        let output_fields = context.output_order.iter().map(|name| {
+        // Compute @output @adt sets (as user-facing ADT values) from subfacts.
+        let output_adt_defs: proc_macro2::TokenStream = context
+            .adts_output
+            .iter()
+            .map(|adt_name| {
+                let lower = adt_name.to_string().to_lowercase();
+                let out_var = format_ident!("__{}_out", lower);
+                let memo_var = format_ident!("__{}_out_memo", lower);
+                let pool_var = format_ident!("__{}_pool", lower);
+                let subfact_var = format_ident!("__{}_subfacts", lower);
+                let id_ty = format_ident!("{}Id", adt_name);
+                let unintern_fn = format_ident!("__unintern_{}", lower);
+                quote! {
+                    let mut #memo_var: ::std::collections::HashMap<#id_ty, #adt_name> =
+                        ::std::collections::HashMap::new();
+                    let #out_var: ::std::collections::HashSet<#adt_name, CrepeHasher> =
+                        #subfact_var
+                            .iter()
+                            .map(|&__id| #unintern_fn(&#pool_var, __id, &mut #memo_var))
+                            .collect();
+                }
+            })
+            .collect();
+
+        let output_rel_fields = context.output_order.iter().map(|name| {
             let lower = to_lowercase(name);
             format_ident!("__{}", lower)
         });
+        let output_adt_fields = context
+            .adts_output
+            .iter()
+            .map(|adt_name| format_ident!("__{}_out", adt_name.to_string().to_lowercase()));
+
         quote! {
-            (#(#output_fields,)*)
+            #output_adt_defs
+            (#(#output_rel_fields,)* #(#output_adt_fields,)*)
         }
     };
 
@@ -1144,7 +1305,9 @@ fn make_stratum(
     Box::new(move |updates| {
         quote! {
             let mut __crepe_first_iteration = true;
-            while __crepe_first_iteration || !(#empty_cond) {
+            let mut __crepe_subfacts_changed = true;
+            while __crepe_first_iteration || !(#empty_cond && !__crepe_subfacts_changed) {
+                __crepe_subfacts_changed = false;
                 #updates
                 #new_decls
                 #rules
@@ -1213,15 +1376,56 @@ fn make_rule(
 ) -> proc_macro2::TokenStream {
     let goal = {
         let relation = &rule.goal.relation;
-        let fields = &rule.goal.fields;
         let name = format_ident!("__{}", to_lowercase(relation));
         let name_new = format_ident!("__{}_new", to_lowercase(relation));
-        quote! {
-            let __crepe_goal = #relation(#fields);
+
+        let mut prelude: Vec<proc_macro2::TokenStream> = Vec::new();
+        let mut field_exprs: Vec<proc_macro2::TokenStream> = Vec::new();
+        let mut q_wrappers: Vec<(Ident, proc_macro2::TokenStream)> = Vec::new();
+
+        for (i, f) in rule.goal.fields.iter().enumerate() {
+            match f {
+                FactField::Expr(expr) => {
+                    // Treat `!Adt::Variant(...)` in head position as "create subfact".
+                    if let Some(inner) = is_unary_bang(expr.as_ref()) {
+                        if extract_adt_pattern(inner).is_some() {
+                            let tmp = format_ident!("__crepe_bang_goal_{}", i);
+                            let create = emit_adt_intern_expr(context, AdtInternMode::Create, inner);
+                            prelude.push(quote! { let #tmp = #create; });
+                            field_exprs.push(quote! { #tmp });
+                            continue;
+                        }
+                    }
+                    field_exprs.push(quote! { #expr });
+                }
+                FactField::SubfactRef(_q, expr) => {
+                    // `?Adt::Variant(...)` in head position: lookup-only. If absent, rule does not fire.
+                    let tmp = format_ident!("__crepe_q_goal_{}", i);
+                    let lookup = emit_adt_intern_expr(context, AdtInternMode::Lookup, expr.as_ref());
+                    q_wrappers.push((tmp.clone(), lookup));
+                    field_exprs.push(quote! { #tmp });
+                }
+                FactField::Ignored(t) => {
+                    abort!(t.span(), "Cannot have _ in goal atom of rule.")
+                }
+                FactField::Ref(t, _) => {
+                    abort!(t.span(), "Cannot have `ref` in goal atom of rule.")
+                }
+            }
+        }
+
+        let core = quote! {
+            #(#prelude)*
+            let __crepe_goal = #relation(#(#field_exprs),*);
             if !#name.contains(&__crepe_goal) {
                 #name_new.insert(__crepe_goal);
             }
-        }
+        };
+
+        q_wrappers
+            .into_iter()
+            .rev()
+            .fold(core, |acc, (tmp, lookup)| quote! { if let Some(#tmp) = #lookup { #acc } })
     };
     let fact_positions: Vec<_> = rule
         .clauses
@@ -1240,7 +1444,15 @@ fn make_rule(
         .collect();
 
     if fact_positions.is_empty() {
-        // Will not change, so we only need to evaluate it once
+        // If the rule depends on ADT subfacts (via `Adt(...)` pseudo-relations),
+        // then it *can* change as new ADT subfacts are interned. In that case,
+        // we must evaluate it every iteration of the stratum loop.
+        let has_adt_fact = rule.clauses.iter().any(|c| match c {
+            Clause::Fact(f) => context.adts.contains_key(&f.relation.to_string()),
+            _ => false,
+        });
+
+        // Otherwise, it will not change, so we only need to evaluate it once.
         let mut datalog_vars: HashSet<String> = HashSet::new();
         #[allow(clippy::needless_collect)]
         let fragments: Vec<_> = rule
@@ -1250,9 +1462,13 @@ fn make_rule(
             .map(|clause| make_clause(context, clause, false, &mut datalog_vars, indices))
             .collect();
         let eval_loop = fragments.into_iter().rev().fold(goal, |x, f| f(x));
-        quote! {
-            if __crepe_first_iteration {
-                #eval_loop
+        if has_adt_fact {
+            quote! { #eval_loop }
+        } else {
+            quote! {
+                if __crepe_first_iteration {
+                    #eval_loop
+                }
             }
         }
     } else {
@@ -1284,20 +1500,56 @@ fn make_clause(
     datalog_vars: &mut HashSet<String>,
     indices: &mut HashSet<Index>,
 ) -> Box<QuoteWrapper> {
-    // Ignore context for now until we fully implement ADT pattern matching
-    let _ = context;
     match clause {
         Clause::Fact(fact) => {
             let name = &fact.relation;
+            // ADT-as-relation pseudo-clause: `Adt(x)` or `Adt(Adt::Variant(...))`
+            if context.adts.contains_key(&name.to_string()) {
+                assert!(!only_update);
+                return make_adt_subfact_clause(fact, datalog_vars);
+            }
+
+            let rel = context.get_relation(&name.to_string()).expect("relation should exist");
+
+            // Check if any field has an ADT pattern match
+            let mut has_adt_pattern = false;
+            let mut adt_patterns: Vec<Option<(String, AdtPattern)>> = Vec::new();
+
+            for (i, field) in fact.fields.iter().enumerate() {
+                if let FactField::Expr(expr) = field {
+                    if let Some(pattern) = extract_adt_pattern(expr) {
+                        // Check if this field's type is an ADT ID type
+                        let field_ty = &rel.fields[i].ty;
+                        if let Some(adt_decl) = context.is_adt_type(field_ty) {
+                            let adt_name = adt_decl.name.to_string();
+                            has_adt_pattern = true;
+                            adt_patterns.push(Some((adt_name, pattern)));
+                            continue;
+                        }
+                    }
+                }
+                adt_patterns.push(None);
+            }
+
+            // If we have ADT patterns, check if we need to bind fact field values
+            // by looking at what variables are already in datalog_vars (from the goal)
+            // This is a heuristic - we'll bind fact fields if a matching variable exists
+
             if fact.negate.is_some() {
                 // Special case: stratified negation, needs to be handled separately
                 assert!(!only_update);
+                if has_adt_pattern {
+                    abort!(fact.relation.span(), "ADT pattern matching not supported in negated clauses");
+                }
                 let to_mode = |f: &FactField| match f {
                     FactField::Ignored(_) => IndexMode::Free,
                     FactField::Ref(_, ident) => {
                         abort!(ident, "Unable to bind values in negated clause")
                     }
                     FactField::Expr(_) => IndexMode::Bound,
+                    FactField::SubfactRef(q, _) => {
+                        abort!(q.span(), "`?Adt::Variant(...)` is not supported in negated clauses")
+                    }
                 };
                 let index = Index {
                     name: name.clone(),
@@ -1319,6 +1571,12 @@ fn make_clause(
                     }
                 });
             }
+
+            // Handle ADT pattern matching
+            if has_adt_pattern {
+                return make_adt_pattern_clause(context, &fact, rel, only_update, datalog_vars, indices, adt_patterns);
+            }
+
             let mut setters = Vec::new();
             let mut index_mode = Vec::new();
             for (i, field) in fact.fields.iter().enumerate() {
@@ -1347,6 +1605,9 @@ fn make_clause(
                         } else {
                             index_mode.push(IndexMode::Bound);
                         }
+                    }
+                    FactField::SubfactRef(q, _) => {
+                        abort!(q.span(), "`?Adt::Variant(...)` is only supported in rule heads")
                     }
                 }
             }
@@ -1408,11 +1669,98 @@ fn make_clause(
         }
         Clause::Let(guard) => {
             assert!(!only_update);
+
+            // Check if this is an ADT pattern match like `List::Cons(head, tail_id) = list_id`
+            if let Some((adt_name, variant_name, field_pats, rhs_ident)) = extract_adt_pattern_from_let(&guard.pat, &guard.expr, context) {
+                // Generate ADT pattern matching code
+                let pool_var = format_ident!("__{}_pool", adt_name.to_string().to_lowercase());
+                let interned_name = format_ident!("__{}Interned", adt_name);
+                let adt_value_var = format_ident!("__adt_value_let");
+
+                // Extract variables from field patterns
+                let mut field_bindings = Vec::new();
+                let mut pattern_fields: Vec<proc_macro2::TokenStream> = Vec::new();
+
+                for (i, field_pat) in field_pats.iter().enumerate() {
+                    // Check if field pattern is a variable or wildcard
+                    match field_pat {
+                        Pat::Wild(_) => {
+                            pattern_fields.push(quote! { _ });
+                        }
+                        Pat::Ident(pi) => {
+                            let var_name = &pi.ident;
+                            datalog_vars.insert(var_name.to_string());
+                            let temp_var = format_ident!("__field_{}", i);
+                            pattern_fields.push(quote! { #temp_var });
+                            let var_name_clone = var_name.clone();
+                            field_bindings.push(quote! {
+                                let #var_name_clone = #temp_var;
+                            });
+                        }
+                        _ => {
+                            // Other patterns - bind to temp and check equality
+                            let temp_var = format_ident!("__field_{}", i);
+                            pattern_fields.push(quote! { #temp_var });
+                            let field_pat_clone = field_pat.clone();
+                            field_bindings.push(quote! {
+                                if !matches!(#temp_var, #field_pat_clone) {
+                                    continue;
+                                }
+                            });
+                        }
+                    }
+                }
+
+                let field_bindings: proc_macro2::TokenStream = field_bindings.into_iter().collect();
+                let pool_var_clone = pool_var.clone();
+                let interned_name_clone = interned_name.clone();
+                let variant_name_clone = variant_name.clone();
+                let adt_value_var_clone = adt_value_var.clone();
+                let rhs_ident_clone = rhs_ident.clone();
+
+                if field_pats.is_empty() {
+                    // Unit variant
+                    return Box::new(move |body| {
+                        quote! {
+                            let #adt_value_var_clone = #pool_var_clone.get(#rhs_ident_clone).clone();
+                            if let #interned_name_clone::#variant_name_clone = #adt_value_var_clone {
+                                #body
+                            }
+                        }
+                    });
+                } else {
+                    // Variant with fields
+                    let pattern_fields_clone = pattern_fields.clone();
+                    let field_bindings_clone = field_bindings.clone();
+                    return Box::new(move |body| {
+                        quote! {
+                            let #adt_value_var_clone = #pool_var_clone.get(#rhs_ident_clone).clone();
+                            if let #interned_name_clone::#variant_name_clone(#(#pattern_fields_clone),*) = #adt_value_var_clone {
+                                #field_bindings_clone
+                                #body
+                            }
+                        }
+                    });
+                }
+            }
+
+            // Regular let binding - not an ADT pattern
             pat_datalog_vars(&guard.pat, datalog_vars);
+            let pat = guard.pat;
+            let expr = guard.expr;
+            let rhs: proc_macro2::TokenStream = if let Some(inner) = is_unary_bang(expr.as_ref()) {
+                if extract_adt_pattern(inner).is_some() {
+                    emit_adt_intern_expr(context, AdtInternMode::Create, inner)
+                } else {
+                    quote! { #expr }
+                }
+            } else {
+                quote! { #expr }
+            };
             Box::new(move |body| {
                 quote! {
                     #[allow(irrefutable_let_patterns)]
-                    if #guard { #body }
+                    if let #pat = #rhs { #body }
                 }
             })
         }
@@ -1424,17 +1772,198 @@ fn make_clause(
                 }
             })
         }
+        Clause::Bang(expr) => {
+            assert!(!only_update);
+            let create = emit_adt_intern_expr(context, AdtInternMode::Create, &expr);
+            Box::new(move |body| {
+                quote! {
+                    let _ = #create;
+                    #body
+                }
+            })
+        }
+    }
+}
+
+fn make_adt_subfact_clause(
+    fact: Fact,
+    datalog_vars: &mut HashSet<String>,
+) -> Box<QuoteWrapper> {
+    let adt_name = fact.relation.clone();
+    let subfact_var = format_ident!("__{}_subfacts", adt_name.to_string().to_lowercase());
+    let pool_var = format_ident!("__{}_pool", adt_name.to_string().to_lowercase());
+    let interned_name = format_ident!("__{}Interned", adt_name);
+
+    let fact_field_var_name = format!("{}_id", adt_name.to_string().to_lowercase());
+    let span = adt_name.span();
+    let fact_field_var = Ident::new(&fact_field_var_name, span);
+    datalog_vars.insert(fact_field_var_name);
+
+    if fact.fields.len() != 1 {
+        abort!(
+            span,
+            "ADT '{}' used as a fact must have arity 1",
+            adt_name
+        );
+    }
+
+    let field = fact.fields.iter().next().expect("arity checked");
+
+    match field {
+        FactField::Ignored(_) => Box::new(move |body| {
+            quote_spanned! {span=>
+                let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                    #subfact_var.iter().copied().collect();
+                for #fact_field_var in __crepe_subfacts_snapshot {
+                    #body
+                }
+            }
+        }),
+        FactField::Ref(_, ident) => {
+            datalog_vars.insert(ident.to_string());
+            let ident = ident.clone();
+            Box::new(move |body| {
+                quote_spanned! {span=>
+                    let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                        #subfact_var.iter().copied().collect();
+                    for #fact_field_var in __crepe_subfacts_snapshot {
+                        let #ident = &#fact_field_var;
+                        #body
+                    }
+                }
+            })
+        }
+        FactField::Expr(expr) => {
+            // Pattern form: Adt(Adt::Variant(...))
+            if let Some(pattern) = extract_adt_pattern(expr.as_ref()) {
+                // Bind pattern variables
+                for v in adt_pattern_datalog_vars(&pattern) {
+                    datalog_vars.insert(v.to_string());
+                }
+
+                let variant_name = pattern.variant_name;
+                let mut pattern_fields: Vec<proc_macro2::TokenStream> = Vec::new();
+                let mut field_bindings: Vec<proc_macro2::TokenStream> = Vec::new();
+
+                for (i, arg) in pattern.fields.iter().enumerate() {
+                    // Wildcard `_` is stored as Expr::Verbatim in our ADT pattern parser.
+                    let is_wildcard = matches!(arg, syn::Expr::Verbatim(_))
+                        || matches!(
+                            arg,
+                            syn::Expr::Path(syn::ExprPath { path, .. })
+                                if path.is_ident(&syn::Ident::new("_", arg.span()))
+                        );
+                    if is_wildcard {
+                        pattern_fields.push(quote! { _ });
+                        continue;
+                    }
+
+                    let tmp = format_ident!("__field_{}", i);
+                    pattern_fields.push(quote! { #tmp });
+
+                    if let Some(var) = is_datalog_var(arg) {
+                        field_bindings.push(quote! { let #var = #tmp; });
+                    } else {
+                        let arg_ts = quote! { #arg };
+                        field_bindings.push(quote! {
+                            if #arg_ts != #tmp {
+                                continue;
+                            }
+                        });
+                    }
+                }
+
+                let is_unit_variant = pattern.fields.is_empty();
+                return Box::new(move |body| {
+                    if is_unit_variant {
+                        quote_spanned! {span=>
+                            let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                                #subfact_var.iter().copied().collect();
+                            for #fact_field_var in __crepe_subfacts_snapshot {
+                                let __adt_value = #pool_var.get(#fact_field_var).clone();
+                                if let #interned_name::#variant_name = __adt_value {
+                                    #(#field_bindings)*
+                                    #body
+                                }
+                            }
+                        }
+                    } else {
+                        quote_spanned! {span=>
+                            let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                                #subfact_var.iter().copied().collect();
+                            for #fact_field_var in __crepe_subfacts_snapshot {
+                                let __adt_value = #pool_var.get(#fact_field_var).clone();
+                                if let #interned_name::#variant_name(#(#pattern_fields),*) = __adt_value {
+                                    #(#field_bindings)*
+                                    #body
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Non-pattern form: Adt(id_or_var)
+            if let Some(var) = is_datalog_var(expr.as_ref()) {
+                let var_name = var.to_string();
+                if datalog_vars.contains(&var_name) {
+                    // Bound: membership test
+                    let bound_expr = expr.clone();
+                    return Box::new(move |body| {
+                        quote_spanned! {span=>
+                            if #subfact_var.contains(&#bound_expr) {
+                                #body
+                            }
+                        }
+                    });
+                }
+                datalog_vars.insert(var_name);
+                let expr = expr.clone();
+                return Box::new(move |body| {
+                    quote_spanned! {span=>
+                        let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                            #subfact_var.iter().copied().collect();
+                        for #fact_field_var in __crepe_subfacts_snapshot {
+                            let #expr = #fact_field_var;
+                            #body
+                        }
+                    }
+                });
+            }
+
+            // Otherwise: treat as membership test against an expression
+            let bound_expr = expr.clone();
+            Box::new(move |body| {
+                quote_spanned! {span=>
+                    if #subfact_var.contains(&#bound_expr) {
+                        #body
+                    }
+                }
+            })
+        }
+        FactField::SubfactRef(q, _) => abort!(q.span(), "`?Adt::Variant(...)` is only supported in rule heads"),
     }
 }
 
 fn make_output_ty(context: &Context, hasher: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
-    let fields = context.output_order.iter().map(|name| {
+    let rel_fields = context.output_order.iter().map(|name| {
         let rel = context.rels_output.get(&name.to_string()).unwrap();
         relation_type(rel, LifetimeUsage::Item)
     });
+    let adt_fields = context.adts_output.iter().map(|name| {
+        let adt = context
+            .adts
+            .get(&name.to_string())
+            .expect("ADT should exist");
+        let generics = &adt.generics;
+        quote! { #name #generics }
+    });
 
     quote! {
-        (#(::std::collections::HashSet<#fields, #hasher>,)*)
+        (
+            #(::std::collections::HashSet<#rel_fields, #hasher>,)*
+            #(::std::collections::HashSet<#adt_fields, #hasher>,)*
+        )
     }
 }
 
@@ -1534,14 +2063,415 @@ fn extract_adt_pattern(expr: &Expr) -> Option<AdtPattern> {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum AdtInternMode {
+    /// Create / intern (Slog `!` semantics)
+    Create,
+    /// Lookup-only (Slog `?` semantics)
+    Lookup,
+}
+
+fn is_unary_bang(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Unary(u) => match &u.op {
+            syn::UnOp::Not(_) => Some(u.expr.as_ref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn adt_variant_field_types<'a>(adt: &'a AdtDecl, variant: &Ident) -> Option<Vec<&'a Type>> {
+    for v in adt.variants.iter() {
+        if v.name == *variant {
+            if let Some(fields) = &v.fields {
+                return Some(fields.fields.iter().collect());
+            }
+            return Some(Vec::new());
+        }
+    }
+    None
+}
+
+fn is_self_reference_type(ty: &Type, adt_name: &Ident) -> bool {
+    match ty {
+        Type::Path(type_path) => {
+            if type_path.qself.is_none() {
+                if let Some(segment) = type_path.path.segments.last() {
+                    return segment.ident == *adt_name;
+                }
+            }
+            false
+        }
+        Type::Paren(paren) => is_self_reference_type(&paren.elem, adt_name),
+        _ => false,
+    }
+}
+
+fn emit_adt_intern_expr(
+    context: &Context,
+    mode: AdtInternMode,
+    ctor_expr: &Expr,
+) -> proc_macro2::TokenStream {
+    let pattern = extract_adt_pattern(ctor_expr).unwrap_or_else(|| {
+        abort!(
+            ctor_expr.span(),
+            "Expected an ADT constructor like `Adt::Variant(...)`"
+        )
+    });
+
+    let adt_name = pattern.adt_name;
+    let variant_name = pattern.variant_name;
+    let args = pattern.fields;
+
+    let adt_decl = context.adts.get(&adt_name.to_string()).unwrap_or_else(|| {
+        abort!(
+            adt_name.span(),
+            "Unknown ADT '{}'. Did you forget to declare it with `@adt enum {}`?",
+            adt_name,
+            adt_name
+        )
+    });
+
+    let expected_types = adt_variant_field_types(adt_decl, &variant_name).unwrap_or_else(|| {
+        abort!(
+            variant_name.span(),
+            "Unknown variant '{}::{}'",
+            adt_name,
+            variant_name
+        )
+    });
+
+    if expected_types.len() != args.len() {
+        abort!(
+            ctor_expr.span(),
+            "ADT constructor '{}::{}' expects {} argument(s), got {}",
+            adt_name,
+            variant_name,
+            expected_types.len(),
+            args.len()
+        );
+    }
+
+    let pool_var = format_ident!("__{}_pool", adt_name.to_string().to_lowercase());
+    let subfact_var = format_ident!("__{}_subfacts", adt_name.to_string().to_lowercase());
+    let interned_name = format_ident!("__{}Interned", adt_name);
+
+    let mut arg_toks: Vec<proc_macro2::TokenStream> = Vec::new();
+    for (arg_expr, expected_ty) in args.iter().zip(expected_types.iter()) {
+        if is_self_reference_type(expected_ty, &adt_decl.name) {
+            // Recursive position: should be an AdtId. Permit nested constructors in Create mode.
+            if let Some(inner) = is_unary_bang(arg_expr) {
+                if mode == AdtInternMode::Lookup {
+                    abort!(arg_expr.span(), "Nested `!` is not allowed inside `?` subfact lookup");
+                }
+                arg_toks.push(emit_adt_intern_expr(context, AdtInternMode::Create, inner));
+                continue;
+            }
+            if extract_adt_pattern(arg_expr).is_some() {
+                if mode == AdtInternMode::Create {
+                    arg_toks.push(emit_adt_intern_expr(context, AdtInternMode::Create, arg_expr));
+                    continue;
+                }
+                abort!(
+                    arg_expr.span(),
+                    "Nested ADT constructors are not allowed inside `?` subfact lookup; pass an `{}`Id instead",
+                    adt_name
+                );
+            }
+        }
+        arg_toks.push(quote! { #arg_expr });
+    }
+
+    let interned_value = if arg_toks.is_empty() {
+        quote! { #interned_name::#variant_name }
+    } else {
+        quote! { #interned_name::#variant_name(#(#arg_toks),*) }
+    };
+
+    match mode {
+        AdtInternMode::Create => {
+            quote! {{
+                let __interned = #interned_value;
+                let __id = #pool_var.intern(__interned);
+                let __added = #subfact_var.insert(__id);
+                __crepe_subfacts_changed |= __added;
+                __id
+            }}
+        }
+        AdtInternMode::Lookup => {
+            quote! {
+                #pool_var.value_to_id.get(&#interned_value).copied()
+            }
+        }
+    }
+}
+
 /// Extract all datalog variable names from an ADT pattern's fields.
-#[allow(dead_code)]
 fn adt_pattern_datalog_vars(pattern: &AdtPattern) -> Vec<Ident> {
     pattern
         .fields
         .iter()
         .filter_map(|expr| is_datalog_var(expr))
         .collect()
+}
+
+/// Generate code for a fact clause that contains ADT pattern matching.
+/// For example, `AllTerms(Term::VarRef(var))` should iterate over AllTerms,
+/// look up each term_id in the pool, and match against the pattern.
+fn make_adt_pattern_clause(
+    _context: &Context,
+    fact: &Fact,
+    _rel: &Relation,
+    only_update: bool,
+    datalog_vars: &mut HashSet<String>,
+    _indices: &mut HashSet<Index>,
+    adt_patterns: Vec<Option<(String, AdtPattern)>>,
+) -> Box<QuoteWrapper> {
+    let name = &fact.relation;
+    let rel_var_name = if only_update {
+        format_ident!("__{}_update", &to_lowercase(name))
+    } else {
+        format_ident!("__{}", &to_lowercase(name))
+    };
+
+    // Build nested pattern matching code
+    // We'll create nested if-let statements for each ADT pattern
+    let mut setters = Vec::new();
+    // Store owned information needed for code generation
+    #[allow(clippy::type_complexity)]
+    let mut adt_match_info: Vec<(usize, Ident, Ident, Ident, usize, Ident, Vec<(Option<Ident>, Option<proc_macro2::TokenStream>, bool)>, syn::Index, Ident)> = Vec::new();
+
+            // First pass: collect setters for non-ADT fields and collect ADT match info
+    for (i, field) in fact.fields.iter().enumerate() {
+        if let Some((ref adt_name, ref pattern)) = adt_patterns[i] {
+            // This field has an ADT pattern - store info for later code generation
+            let pool_var = format_ident!("__{}_pool", adt_name.to_lowercase());
+            let interned_name = format_ident!("__{}Interned", adt_name);
+            let adt_value_var = format_ident!("__adt_value_{}", i);
+            let variant_name = pattern.variant_name.clone();
+            let fact_field_idx = syn::Index::from(i);
+
+            // Extract the fact field value (e.g., term_id from AllTerms(term_id))
+            // Use naming convention: {adt_name}_id (e.g., term_id for Term, list_id for List)
+            let fact_field_var_name = format!("{}_id", adt_name.to_lowercase());
+            let fact_field_var = Ident::new(&fact_field_var_name, fact.relation.span());
+
+            // Register the fact field variable so it can be used in the goal
+            datalog_vars.insert(fact_field_var_name.clone());
+
+            // Extract field info: handle wildcards and variables
+            let mut field_info = Vec::new();
+            for expr in &pattern.fields {
+                // Check if it's a wildcard `_`
+                // `_` can be parsed as Expr::Path or Expr::Verbatim depending on context
+                let is_wildcard = match expr {
+                    syn::Expr::Path(syn::ExprPath { path, .. }) => {
+                        path.is_ident(&syn::Ident::new("_", expr.span()))
+                    }
+                    syn::Expr::Verbatim(_) => {
+                        // Verbatim expressions are used for _ wildcards to avoid type checking
+                        // We can detect them by checking if the expression is Verbatim
+                        // (all _ wildcards in ADT patterns are stored as Verbatim)
+                        true
+                    }
+                    _ => false,
+                };
+
+                if is_wildcard {
+                    field_info.push((None, None, true)); // (var, expr, is_wildcard)
+                } else if let Some(var) = is_datalog_var(expr) {
+                    field_info.push((Some(var.clone()), None, false));
+                } else {
+                    field_info.push((None, Some(quote! { #expr }), false));
+                }
+            }
+
+            // Extract variables from the pattern fields (excluding wildcards)
+            let pattern_vars: Vec<_> = pattern.fields.iter()
+                .filter_map(|expr| {
+                    // Skip wildcards (both Path and Verbatim)
+                    match expr {
+                        syn::Expr::Path(syn::ExprPath { path, .. }) => {
+                            if path.is_ident(&syn::Ident::new("_", expr.span())) {
+                                return None;
+                            }
+                        }
+                        syn::Expr::Verbatim(_) => {
+                            // Verbatim expressions are wildcards
+                            return None;
+                        }
+                        _ => {}
+                    }
+                    is_datalog_var(expr)
+                })
+                .collect();
+
+            // Register these variables as datalog vars
+            for var in &pattern_vars {
+                datalog_vars.insert(var.to_string());
+            }
+
+            adt_match_info.push((i, pool_var, interned_name, adt_value_var, i, variant_name, field_info, fact_field_idx, fact_field_var));
+        } else {
+            // Regular field handling - add to setters
+            let idx = syn::Index::from(i);
+            match field {
+                FactField::Ignored(_) => {
+                    // No code needed
+                }
+                FactField::Ref(_, ident) => {
+                    datalog_vars.insert(ident.to_string());
+                    setters.push(quote! {
+                        let #ident = &__crepe_var.#idx;
+                    });
+                }
+                FactField::Expr(expr) => {
+                    if let Some(var) = is_datalog_var(expr) {
+                        let var_name = var.to_string();
+                        if !datalog_vars.contains(&var_name) {
+                            datalog_vars.insert(var_name);
+                            setters.push(quote! {
+                                let #field = __crepe_var.#idx;
+                            });
+                        }
+                    }
+                }
+                FactField::SubfactRef(q, _) => {
+                    abort!(q.span(), "`?Adt::Variant(...)` is only supported in rule heads")
+                }
+            }
+        }
+    }
+
+    let setters: proc_macro2::TokenStream = setters.into_iter().collect();
+
+    // Build nested pattern match chain
+    Box::new(move |body| {
+        // Start with the body and setters
+        let mut code = quote! {
+            #setters
+            #body
+        };
+
+        // Wrap with ADT pattern matches in reverse order (innermost first)
+        for (_i, pool_var, interned_name, adt_value_var, _field_idx, variant_name, field_info, fact_field_idx, fact_field_var) in adt_match_info.iter().rev() {
+            // Extract the fact field value (the ADT ID) - bind it so it can be used in the goal
+            // We'll bind it with a name that matches common patterns (like term_id for Term fields)
+            let fact_field_binding = quote! {
+                let #fact_field_var = __crepe_var.#fact_field_idx;
+            };
+            // Build pattern matching - need to use proper tuple struct field syntax
+            let mut pattern_fields: Vec<proc_macro2::TokenStream> = Vec::new();
+            let mut field_bindings: Vec<proc_macro2::TokenStream> = Vec::new();
+
+            for (j, (var_opt, expr_ts_opt, is_wildcard)) in field_info.iter().enumerate() {
+                if *is_wildcard {
+                    // Wildcard - use _ in the pattern (this is valid in pattern context)
+                    pattern_fields.push(quote! { _ });
+                } else {
+                    // For pattern matching, we bind the field to a temporary or variable
+                    let temp_var = format_ident!("__field_{}", j);
+                    pattern_fields.push(quote! { #temp_var });
+
+                    if let Some(var) = var_opt {
+                        // Variable field - bind it from the temp
+                        field_bindings.push(quote! {
+                            let #var = #temp_var;
+                        });
+                    } else if let Some(expr_ts) = expr_ts_opt {
+                        // Non-variable field - generate equality check
+                        field_bindings.push(quote! {
+                            if #expr_ts != #temp_var {
+                                continue;
+                            }
+                        });
+                    }
+                }
+            }
+
+            if field_info.is_empty() {
+                // Unit variant
+                code = quote! {
+                    #fact_field_binding
+                    let #adt_value_var = #pool_var.get(#fact_field_var).clone();
+                    if let #interned_name::#variant_name = #adt_value_var {
+                        #code
+                    }
+                };
+            } else {
+                // Variant with fields - use tuple struct pattern matching
+                code = quote! {
+                    #fact_field_binding
+                    let #adt_value_var = #pool_var.get(#fact_field_var).clone();
+                    if let #interned_name::#variant_name(#(#pattern_fields),*) = #adt_value_var {
+                        #(#field_bindings)*
+                        #code
+                    }
+                };
+            }
+        }
+
+        quote! {
+            for __crepe_var in &#rel_var_name {
+                #code
+            }
+        }
+    })
+}
+
+/// Extract ADT pattern from a let binding like `List::Cons(head, tail_id) = list_id`.
+/// Returns (adt_name, variant_name, field_patterns, rhs_variable) if it's an ADT pattern match.
+fn extract_adt_pattern_from_let(
+    pat: &Pat,
+    expr: &Expr,
+    context: &Context,
+) -> Option<(Ident, Ident, Vec<Pat>, Ident)> {
+    use syn::{PatPath, PatTupleStruct};
+
+    // Check if pattern is a tuple struct pattern like List::Cons(...)
+    if let Pat::TupleStruct(PatTupleStruct { path, elems, .. }) = pat {
+        if path.segments.len() == 2 {
+            let adt_name = &path.segments[0].ident;
+            let variant_name = &path.segments[1].ident;
+
+            // Check if ADT name starts with uppercase and exists in context
+            if adt_name.to_string().chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                if context.adts.contains_key(&adt_name.to_string()) {
+                    // Check if RHS is a variable
+                    if let Some(rhs_var) = is_datalog_var(expr) {
+                        return Some((
+                            adt_name.clone(),
+                            variant_name.clone(),
+                            elems.iter().cloned().collect(),
+                            rhs_var,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Also support unit variants like `let List::Nil = list_id`.
+    if let Pat::Path(PatPath { path, .. }) = pat {
+        if path.segments.len() == 2 {
+            let adt_name = &path.segments[0].ident;
+            let variant_name = &path.segments[1].ident;
+            if adt_name
+                .to_string()
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+                && context.adts.contains_key(&adt_name.to_string())
+            {
+                if let Some(rhs_var) = is_datalog_var(expr) {
+                    return Some((adt_name.clone(), variant_name.clone(), Vec::new(), rhs_var));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Visits a pattern in `ExprLet` position, returning all Datalog variables that

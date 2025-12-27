@@ -39,33 +39,25 @@ crepe! {
     struct FreeVar(VarId, Term);  // This becomes FreeVar(VarId, TermId)
 
     // Rule 1: VarRef has its variable as free
-    // Inside rules, pool.get() returns &__TermInterned (internal type with TermId)
-    FreeVar(*var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::VarRef(var) = term;
+    // Clean syntax: pattern match directly in the fact field!
+    FreeVar(var, term_id) <-
+        AllTerms(Term::VarRef(var));
 
     // Rule 2: Free vars propagate through Lam, except bound var
     FreeVar(var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::Lam(bound, body_id) = term,
-        FreeVar(var, *body_id),
-        (var != *bound);
+        AllTerms(Term::Lam(bound, body_id)),
+        FreeVar(var, body_id),
+        (var != bound);
 
     // Rule 3: Free vars propagate through App (func)
     FreeVar(var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::App(func_id, _) = term,
-        FreeVar(var, *func_id);
+        AllTerms(Term::App(func_id, _)),
+        FreeVar(var, func_id);
 
     // Rule 4: Free vars propagate through App (arg)
     FreeVar(var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::App(_, arg_id) = term,
-        FreeVar(var, *arg_id);
+        AllTerms(Term::App(_, arg_id)),
+        FreeVar(var, arg_id);
 }
 
 #[test]

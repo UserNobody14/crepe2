@@ -36,32 +36,24 @@ crepe! {
 
     // Rule 1: VarRef has its variable as free
     // Access the pool with __term_pool to look up values
-    FreeVar(*var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::VarRef(var) = term;
+    FreeVar(var, term_id) <-
+        AllTerms(Term::VarRef(var));
 
     // Rule 2: Free vars propagate through Lam, except bound var
     FreeVar(var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::Lam(bound, body_id) = term,
-        FreeVar(var, *body_id),
-        (var != *bound);
+        AllTerms(Term::Lam(bound, body_id)),
+        FreeVar(var, body_id),
+        (var != bound);
 
     // Rule 3: Free vars propagate through App (func)
     FreeVar(var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::App(func_id, _) = term,
-        FreeVar(var, *func_id);
+        AllTerms(Term::App(func_id, _)),
+        FreeVar(var, func_id);
 
     // Rule 4: Free vars propagate through App (arg)
     FreeVar(var, term_id) <-
-        AllTerms(term_id),
-        let term = __term_pool.get(term_id),
-        let __TermInterned::App(_, arg_id) = term,
-        FreeVar(var, *arg_id);
+        AllTerms(Term::App(_, arg_id)),
+        FreeVar(var, arg_id);
 }
 
 // Helper function to count free occurrences of a variable in a term

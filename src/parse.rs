@@ -4,8 +4,8 @@ use quote::{quote, ToTokens};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::{
-    braced, parenthesized, parse_quote, token, Attribute, Expr, ExprLet, Field, Generics, Ident,
-    Pat, Result, Token, Type, Visibility,
+    braced, parenthesized, parse_quote, token, Attribute, Expr, ExprCall, ExprLet, ExprPath, Field, Generics, Ident,
+    Pat, Path, Result, Token, Type, Visibility,
 };
 
 #[derive(Clone)]
@@ -16,9 +16,14 @@ pub struct Program {
 }
 
 /// An ADT (Algebraic Data Type) declaration for subfact closure support.
-/// Syntax: `@adt enum Name { Variant1(Type1, Type2), Variant2(Type3), ... }`
+/// Syntax:
+/// - `@adt enum Name { Variant1(Type1, Type2), Variant2(Type3), ... }`
+/// - `@input @adt enum Name { ... }`
+/// - `@output @adt enum Name { ... }`
 #[derive(Clone)]
 pub struct AdtDecl {
+    /// Optional IO tag (`input` or `output`) applied to this ADT.
+    pub io_attribute: Option<Ident>,
     pub attrs: Vec<Attribute>,
     pub visibility: Visibility,
     pub enum_token: Token![enum],
@@ -46,11 +51,32 @@ pub struct AdtVariantFields {
 
 impl Parse for AdtDecl {
     fn parse(input: ParseStream) -> Result<Self> {
+        // Allow optional IO attribute before @adt.
+        // Examples:
+        // - @adt enum ...
+        // - @input @adt enum ...
+        // - @output @adt enum ...
         let _: Token![@] = input.parse()?;
-        let _adt_ident: Ident = input.parse()?; // consume "adt"
+        let first: Ident = input.parse()?;
+
+        let io_attribute = if first == "input" || first == "output" {
+            let _: Token![@] = input.parse()?;
+            let adt_ident: Ident = input.parse()?;
+            if adt_ident != "adt" {
+                return Err(input.error("expected @adt after @input/@output"));
+            }
+            Some(first)
+        } else {
+            if first != "adt" {
+                return Err(input.error("expected @adt or @input/@output @adt"));
+            }
+            None
+        };
+
         let content;
         #[allow(clippy::mixed_read_write_in_expression)]
         Ok(Self {
+            io_attribute,
             attrs: input.call(Attribute::parse_outer)?,
             visibility: input.parse()?,
             enum_token: input.parse()?,
@@ -98,8 +124,21 @@ impl Parse for Program {
                 if attr == "adt" {
                     // Parse @adt enum declaration
                     adts.push(input.parse()?);
+                } else if attr == "input" || attr == "output" {
+                    // Could be @input @adt ... or a normal @input/@output relation.
+                    let fork2 = fork.fork();
+                    if fork2.peek(Token![@]) {
+                        let _: Token![@] = fork2.parse()?;
+                        if let Ok(attr2) = fork2.parse::<Ident>() {
+                            if attr2 == "adt" {
+                                adts.push(input.parse()?);
+                                continue;
+                            }
+                        }
+                    }
+                    relations.push(input.parse()?);
                 } else {
-                    // Parse @input or @output relation
+                    // Parse @input/@output relation (or error later)
                     relations.push(input.parse()?);
                 }
             } else if lookahead.peek(Token![struct]) {
@@ -235,6 +274,8 @@ pub enum Clause {
     Expr(Expr),
     Let(ExprLet),
     For(For),
+    /// Bang clause: `!Adt::Variant(...)` creates/interns an ADT subfact during rule evaluation.
+    Bang(Expr),
 }
 
 impl Parse for Clause {
@@ -247,6 +288,53 @@ impl Parse for Clause {
         } else if lookahead.peek(Token![for]) {
             input.parse().map(Clause::For)
         } else if lookahead.peek(Ident) || lookahead.peek(Token![!]) {
+            // If this begins with `!`, it could be either:
+            // - a negated fact: !Rel(...)
+            // - a bang ADT constructor: !Adt::Variant(...)
+            if lookahead.peek(Token![!]) {
+                let fork = input.fork();
+                let _: Token![!] = fork.parse()?;
+                if let Ok(path) = fork.parse::<Path>() {
+                    if path.segments.len() == 2 {
+                        // Treat as bang constructor.
+                        let _bang: Token![!] = input.parse()?;
+                        let expr = parse_adt_constructor_expr(input)?;
+                        return Ok(Clause::Bang(expr));
+                    }
+                }
+            }
+
+            // Check if this might be an ADT pattern let binding (e.g., List::Cons(...) = ...)
+            let fork = input.fork();
+            if let Ok(path) = fork.parse::<Path>() {
+                if path.segments.len() == 2 {
+                    // Check if first segment starts with uppercase (likely an ADT)
+                    let first_seg = &path.segments[0];
+                    if first_seg.ident.to_string().chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                        // Check if it has parentheses and then an equals sign
+                        if fork.peek(token::Paren) {
+                            let content;
+                            let _ = parenthesized!(content in fork);
+                            // Skip the content for now - we'll parse it properly below
+                            if fork.peek(Token![=]) {
+                                // This looks like an ADT pattern let binding - parse it
+                                let pat = Pat::parse_single(input)?;
+                                let _eq: Token![=] = input.parse()?;
+                                let expr: Expr = input.parse()?;
+                                // Create an ExprLet with the pattern and expression
+                                return Ok(Clause::Let(ExprLet {
+                                    attrs: Vec::new(),
+                                    let_token: parse_quote!(let),
+                                    pat: Box::new(pat),
+                                    eq_token: parse_quote!(=),
+                                    expr: Box::new(expr),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            // Not an ADT pattern let binding - parse as fact
             input.parse().map(Clause::Fact)
         } else {
             Err(lookahead.error())
@@ -274,12 +362,23 @@ impl Parse for Fact {
                 |input| {
                     if input.peek(Token![_]) {
                         Ok(FactField::Ignored(input.parse()?))
+                    } else if input.peek(Token![?]) {
+                        let q: Token![?] = input.parse()?;
+                        let expr = parse_adt_constructor_expr(input)?;
+                        Ok(FactField::SubfactRef(q, Box::new(expr)))
                     } else if input.peek(Token![ref]) {
                         let ref_tok: Token![ref] = input.parse()?;
                         let ident: Ident = input.parse()?;
                         Ok(FactField::Ref(ref_tok, ident))
                     } else {
-                        Ok(FactField::Expr(input.parse()?))
+                        // Try to parse ADT patterns specially to allow _ in argument positions
+                        // Peek ahead to see if this looks like an ADT pattern (Ident::Ident(...))
+                        if let Ok(expr) = parse_adt_pattern_expr(input) {
+                            Ok(FactField::Expr(Box::new(expr)))
+                        } else {
+                            // Fall back to regular expression parsing
+                            Ok(FactField::Expr(input.parse()?))
+                        }
                     }
                 },
                 Token![,],
@@ -313,6 +412,104 @@ pub enum FactField {
     Ignored(Token![_]),
     Ref(Token![ref], Ident),
     Expr(Box<Expr>),
+    /// Subfact reference (lookup-only): `?Adt::Variant(...)` in a head field.
+    SubfactRef(Token![?], Box<Expr>),
+}
+
+/// Parse an ADT pattern expression that allows `_` in argument positions.
+/// For example: `Term::App(func_id, _)` where `_` is allowed.
+fn parse_adt_pattern_expr(input: syn::parse::ParseStream) -> syn::Result<Expr> {
+    // Peek to see if we have Ident::Ident pattern
+    let fork = input.fork();
+
+    // Try to parse as path with two segments (e.g., Term::App)
+    if let Ok(path) = fork.parse::<Path>() {
+        if path.segments.len() == 2 {
+            // Check if first segment starts with uppercase (likely an ADT)
+            let first_seg = &path.segments[0];
+            if first_seg.ident.to_string().chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                // This looks like an ADT pattern - check if it has arguments
+                if fork.peek(token::Paren) {
+                    // Advance the real input to match what we parsed
+                    let path = input.parse::<Path>()?;
+                    let content;
+                    let paren_token = parenthesized!(content in input);
+
+                    // Parse arguments, allowing _ as wildcard
+                    let mut args = syn::punctuated::Punctuated::new();
+                    while !content.is_empty() {
+                        if content.peek(Token![_]) {
+                            // Parse _ as a wildcard - use Verbatim to avoid type checking
+                            let _token: Token![_] = content.parse()?;
+                            // Use Verbatim so Rust doesn't try to type-check _ as an expression
+                            // Get span from the token stream position
+                            let span = proc_macro2::Span::call_site();
+                            args.push(Expr::Verbatim(quote::quote_spanned!(span=> _)));
+                        } else {
+                            // Parse as regular expression
+                            args.push(content.parse()?);
+                        }
+
+                        if content.is_empty() {
+                            break;
+                        }
+                        let _comma: Token![,] = content.parse()?;
+                    }
+
+                    // Build the Expr::Call
+                    return Ok(Expr::Call(ExprCall {
+                        attrs: Vec::new(),
+                        func: Box::new(Expr::Path(ExprPath {
+                            attrs: Vec::new(),
+                            qself: None,
+                            path,
+                        })),
+                        paren_token,
+                        args,
+                    }));
+                }
+            }
+        }
+    }
+
+    // Not an ADT pattern, return error to fall back to regular parsing
+    Err(input.error("not an ADT pattern"))
+}
+
+/// Parse an ADT constructor expression of the form `Adt::Variant(...)` or `Adt::Variant`.
+/// This is used by bang (`!`) and question-mark (`?`) subfact forms.
+fn parse_adt_constructor_expr(input: syn::parse::ParseStream) -> syn::Result<Expr> {
+    let fork = input.fork();
+    if let Ok(path) = fork.parse::<Path>() {
+        if path.segments.len() == 2 {
+            // Advance the real input to match what we parsed
+            let path = input.parse::<Path>()?;
+
+            if input.peek(token::Paren) {
+                let content;
+                let paren_token = parenthesized!(content in input);
+                let args: Punctuated<Expr, Token![,]> =
+                    content.parse_terminated(Expr::parse, Token![,])?;
+                return Ok(Expr::Call(ExprCall {
+                    attrs: Vec::new(),
+                    func: Box::new(Expr::Path(ExprPath {
+                        attrs: Vec::new(),
+                        qself: None,
+                        path,
+                    })),
+                    paren_token,
+                    args,
+                }));
+            }
+
+            return Ok(Expr::Path(ExprPath {
+                attrs: Vec::new(),
+                qself: None,
+                path,
+            }));
+        }
+    }
+    Err(input.error("expected ADT constructor of the form Adt::Variant(...)"))
 }
 
 impl ToTokens for FactField {
@@ -321,6 +518,7 @@ impl ToTokens for FactField {
             FactField::Ignored(t) => tokens.extend(quote! { #t }),
             FactField::Ref(ref_tok, ident) => tokens.extend(quote! { #ref_tok #ident }),
             FactField::Expr(expr) => tokens.extend(quote! { #expr }),
+            FactField::SubfactRef(q, expr) => tokens.extend(quote! { #q #expr }),
         }
     }
 }
