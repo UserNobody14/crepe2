@@ -904,6 +904,7 @@ fn make_extend(context: &Context) -> proc_macro2::TokenStream {
                     let converter = format_ident!("__intern_{}", adt_name.to_lowercase());
                     let pool_field = format_ident!("__{}_pool", adt_name.to_lowercase());
                     let subfact_field = format_ident!("__{}_subfacts", adt_name.to_lowercase());
+                    let rel_ty = relation_type(relation, LifetimeUsage::Item);
 
                     quote! {
                         impl #generics_decl ::core::iter::Extend<#adt_type> for Crepe #generics_args {
@@ -918,6 +919,16 @@ fn make_extend(context: &Context) -> proc_macro2::TokenStream {
                                     let __converted = #rel_name(__id);
                                     self.#lower.push(__converted);
                                 }
+                            }
+                        }
+
+                        // Also allow extending the relation struct directly (more Slog-ish ergonomics).
+                        impl #generics_decl ::core::iter::Extend<#rel_ty> for Crepe #generics_args {
+                            fn extend<__I>(&mut self, iter: __I)
+                            where
+                                __I: ::core::iter::IntoIterator<Item = #rel_ty>,
+                            {
+                                self.#lower.extend(iter);
                             }
                         }
                     }
@@ -1094,7 +1105,7 @@ fn make_extend(context: &Context) -> proc_macro2::TokenStream {
 fn make_run(context: &Context) -> proc_macro2::TokenStream {
     let mut indices: HashSet<Index> = HashSet::new();
 
-        let main_loops = {
+    let main_loops = {
         let mut loop_wrappers = Vec::new();
         for stratum in context.strata.iter() {
             loop_wrappers.push(make_stratum(context, stratum, &mut indices));
@@ -1105,6 +1116,21 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
             .map(|(f, stratum)| f(make_updates(context, stratum, &indices)))
             .collect::<proc_macro2::TokenStream>()
     };
+
+    let has_bang = context.rules.iter().any(|rule| {
+        rule.clauses.iter().any(|c| matches!(c, Clause::Bang(_)))
+            || rule.clauses.iter().any(|c| match c {
+                Clause::Let(let_expr) => is_unary_bang(&let_expr.expr)
+                    .is_some_and(|inner| extract_adt_pattern(inner).is_some()),
+                _ => false,
+            })
+            || rule.goal.fields.iter().any(|f| match f {
+                FactField::Expr(expr) => {
+                    is_unary_bang(expr).is_some_and(|inner| extract_adt_pattern(inner).is_some())
+                }
+                _ => false,
+            })
+    });
 
     let initialize = {
         // Move intern pools and subfacts from self (filled during extend)
@@ -1226,13 +1252,26 @@ fn make_run(context: &Context) -> proc_macro2::TokenStream {
 
     let output_ty_hasher = make_output_ty(context, quote! { CrepeHasher });
     let output_ty_default = make_output_ty(context, quote! {});
+    let loops = if has_bang {
+        quote! {
+            // Slog-ish: bangs (`!`) can create ADT subfacts that earlier strata consume.
+            // We therefore run strata in order repeatedly until a full pass adds no new subfacts.
+            let mut __crepe_global_subfacts_changed = true;
+            while __crepe_global_subfacts_changed {
+                __crepe_global_subfacts_changed = false;
+                #main_loops
+            }
+        }
+    } else {
+        quote! { #main_loops }
+    };
     quote! {
         #[allow(clippy::collapsible_if)]
         pub fn run_with_hasher<CrepeHasher: ::std::hash::BuildHasher + ::core::default::Default>(
             self
         ) -> #output_ty_hasher {
             #initialize
-            #main_loops
+            #loops
             #output
         }
 
@@ -1443,12 +1482,26 @@ fn make_rule(
         })
         .collect();
 
-    if fact_positions.is_empty() {
+    // Slog-ish: if the rule contains a bang that interns subfacts, we must evaluate it every iteration
+    // (even if it would normally only be triggered by relation updates), because bang is effectful and
+    // is used to seed/expand call facts.
+    let has_bang = rule.clauses.iter().any(|c| match c {
+        Clause::Bang(_) => true,
+        Clause::Let(let_expr) => is_unary_bang(&let_expr.expr)
+            .is_some_and(|inner| extract_adt_pattern(inner).is_some()),
+        _ => false,
+    }) || rule.goal.fields.iter().any(|f| match f {
+        FactField::Expr(expr) => is_unary_bang(expr).is_some_and(|inner| extract_adt_pattern(inner).is_some()),
+        _ => false,
+    });
+
+    if fact_positions.is_empty() || has_bang {
         // If the rule depends on ADT subfacts (via `Adt(...)` pseudo-relations),
         // then it *can* change as new ADT subfacts are interned. In that case,
         // we must evaluate it every iteration of the stratum loop.
         let has_adt_fact = rule.clauses.iter().any(|c| match c {
             Clause::Fact(f) => context.adts.contains_key(&f.relation.to_string()),
+            Clause::Adt(_) => true,
             _ => false,
         });
 
@@ -1462,7 +1515,7 @@ fn make_rule(
             .map(|clause| make_clause(context, clause, false, &mut datalog_vars, indices))
             .collect();
         let eval_loop = fragments.into_iter().rev().fold(goal, |x, f| f(x));
-        if has_adt_fact {
+        if has_adt_fact || has_bang {
             quote! { #eval_loop }
         } else {
             quote! {
@@ -1658,6 +1711,99 @@ fn make_clause(
                 })
             }
         }
+        Clause::Adt(expr) => {
+            assert!(!only_update);
+            let pattern = extract_adt_pattern(&expr).unwrap_or_else(|| {
+                abort!(expr.span(), "Expected an ADT constructor like `DoLength::Call(x)`")
+            });
+
+            let adt_name = pattern.adt_name;
+            let variant_name = pattern.variant_name;
+            let args = pattern.fields;
+
+            let adt_decl = context.adts.get(&adt_name.to_string()).unwrap_or_else(|| {
+                abort!(adt_name.span(), "Unknown ADT '{}'", adt_name)
+            });
+
+            let expected_types = adt_variant_field_types(adt_decl, &variant_name).unwrap_or_else(|| {
+                abort!(variant_name.span(), "Unknown variant '{}::{}'", adt_name, variant_name)
+            });
+
+            if expected_types.len() != args.len() {
+                abort!(
+                    expr.span(),
+                    "ADT constructor '{}::{}' expects {} argument(s), got {}",
+                    adt_name,
+                    variant_name,
+                    expected_types.len(),
+                    args.len()
+                );
+            }
+
+            // Bind datalog vars found in constructor args
+            for a in &args {
+                if let Some(v) = is_datalog_var(a) {
+                    datalog_vars.insert(v.to_string());
+                }
+            }
+
+            let lower = adt_name.to_string().to_lowercase();
+            let subfact_var = format_ident!("__{}_subfacts", lower);
+            let pool_var = format_ident!("__{}_pool", lower);
+            let interned_name = format_ident!("__{}Interned", adt_name);
+
+            // Build pattern fields / equality checks.
+            let mut pattern_fields: Vec<proc_macro2::TokenStream> = Vec::new();
+            let mut checks: Vec<proc_macro2::TokenStream> = Vec::new();
+
+            for (i, (arg, expected_ty)) in args.iter().zip(expected_types.iter()).enumerate() {
+                let tmp = format_ident!("__field_{}", i);
+                pattern_fields.push(quote! { #tmp });
+
+                if is_self_reference_type(expected_ty, &adt_decl.name) {
+                    // recursive field (Id type): match by equality with value
+                    let arg_ts = quote! { #arg };
+                    checks.push(quote! { if #tmp != #arg_ts { continue; } });
+                } else if let Some(var) = is_datalog_var(arg) {
+                    // bind variable by value
+                    checks.push(quote! { let #var = #tmp; });
+                } else if matches!(arg, syn::Expr::Verbatim(_)) {
+                    // wildcard
+                } else {
+                    let arg_ts = quote! { #arg };
+                    checks.push(quote! { if #tmp != #arg_ts { continue; } });
+                }
+            }
+
+            let is_unit = pattern_fields.is_empty();
+
+            Box::new(move |body| {
+                if is_unit {
+                    quote! {
+                        let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                            #subfact_var.iter().copied().collect();
+                        for __crepe_id in __crepe_subfacts_snapshot {
+                            let __adt_value = #pool_var.get(__crepe_id).clone();
+                            if let #interned_name::#variant_name = __adt_value {
+                                #body
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        let __crepe_subfacts_snapshot: ::std::vec::Vec<_> =
+                            #subfact_var.iter().copied().collect();
+                        for __crepe_id in __crepe_subfacts_snapshot {
+                            let __adt_value = #pool_var.get(__crepe_id).clone();
+                            if let #interned_name::#variant_name(#(#pattern_fields),*) = __adt_value {
+                                #(#checks)*
+                                #body
+                            }
+                        }
+                    }
+                }
+            })
+        }
         Clause::Expr(expr) => {
             assert!(!only_update);
             Box::new(move |body| {
@@ -1748,6 +1894,75 @@ fn make_clause(
             pat_datalog_vars(&guard.pat, datalog_vars);
             let pat = guard.pat;
             let expr = guard.expr;
+            // Slog-ish splice: allow `let x = !Adt::Variant({Rel})` to expand over all facts in a 1-arity relation.
+            if let Some(inner) = is_unary_bang(expr.as_ref()) {
+                if let Some(p) = extract_adt_pattern(inner) {
+                    let mut splice_rel: Option<Ident> = None;
+                    let mut splice_arg_idx: Option<usize> = None;
+                    for (i, a) in p.fields.iter().enumerate() {
+                        if let Some(rel) = extract_brace_relation(a) {
+                            splice_rel = Some(rel);
+                            splice_arg_idx = Some(i);
+                            break;
+                        }
+                    }
+
+                    if let (Some(rel_name), Some(splice_i)) = (splice_rel, splice_arg_idx) {
+                        // Validate relation exists and has arity 1.
+                        let rel = context.get_relation(&rel_name.to_string()).unwrap_or_else(|| {
+                            abort!(
+                                rel_name.span(),
+                                "Unknown relation '{}' used in {{...}} splice",
+                                rel_name
+                            )
+                        });
+                        if rel.fields.len() != 1 {
+                            abort!(
+                                rel_name.span(),
+                                "{{{}}} splice is only supported for 1-arity relations",
+                                rel_name
+                            );
+                        }
+
+                        // Replace the splice argument with a temporary variable that will be bound in the loop.
+                        let splice_var = format_ident!("__crepe_splice");
+                        let mut new_fields = p.fields.clone();
+                        new_fields[splice_i] = syn::parse_quote!(#splice_var);
+
+                        let adt_name = p.adt_name.clone();
+                        let variant_name = p.variant_name.clone();
+                        let field_ts: Vec<proc_macro2::TokenStream> =
+                            new_fields.iter().map(|e| quote! { #e }).collect();
+                        let ctor_ts = if field_ts.is_empty() {
+                            quote! { #adt_name::#variant_name }
+                        } else {
+                            quote! { #adt_name::#variant_name(#(#field_ts),*) }
+                        };
+                        let ctor_expr: Expr = syn::parse2(ctor_ts)
+                            .expect("internal error: could not parse synthesized ADT constructor");
+
+                        let rhs = emit_adt_intern_expr(context, AdtInternMode::Create, &ctor_expr);
+                        let rel_var = format_ident!("__{}", to_lowercase(&rel_name));
+                        let rel_update = format_ident!("{}_update", rel_var);
+
+                        return Box::new(move |body| {
+                            quote! {
+                                let __crepe_rel_snapshot: ::std::vec::Vec<_> =
+                                    #rel_var.iter().chain(#rel_update.iter()).copied().collect();
+                                for __crepe_row in __crepe_rel_snapshot {
+                                    // Note: __crepe_row is the relation tuple struct value (Copy), not a reference.
+                                    let #splice_var = __crepe_row.0;
+                                    #[allow(irrefutable_let_patterns)]
+                                    if let #pat = #rhs {
+                                        #body
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+
             let rhs: proc_macro2::TokenStream = if let Some(inner) = is_unary_bang(expr.as_ref()) {
                 if extract_adt_pattern(inner).is_some() {
                     emit_adt_intern_expr(context, AdtInternMode::Create, inner)
@@ -1757,6 +1972,7 @@ fn make_clause(
             } else {
                 quote! { #expr }
             };
+
             Box::new(move |body| {
                 quote! {
                     #[allow(irrefutable_let_patterns)]
@@ -2081,6 +2297,27 @@ fn is_unary_bang(expr: &Expr) -> Option<&Expr> {
     }
 }
 
+fn extract_brace_relation(expr: &Expr) -> Option<Ident> {
+    // Detect `{RelName}` as a block with a single expression statement that is a simple ident.
+    if let Expr::Block(b) = expr {
+        if b.block.stmts.len() == 1 {
+            if let syn::Stmt::Expr(inner, _) = &b.block.stmts[0] {
+                if let Expr::Path(p) = inner {
+                    if p.attrs.is_empty()
+                        && p.qself.is_none()
+                        && p.path.leading_colon.is_none()
+                        && p.path.segments.len() == 1
+                        && matches!(p.path.segments[0].arguments, syn::PathArguments::None)
+                    {
+                        return Some(p.path.segments[0].ident.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn adt_variant_field_types<'a>(adt: &'a AdtDecl, variant: &Ident) -> Option<Vec<&'a Type>> {
     for v in adt.variants.iter() {
         if v.name == *variant {
@@ -2196,6 +2433,7 @@ fn emit_adt_intern_expr(
                 let __id = #pool_var.intern(__interned);
                 let __added = #subfact_var.insert(__id);
                 __crepe_subfacts_changed |= __added;
+                __crepe_global_subfacts_changed |= __added;
                 __id
             }}
         }

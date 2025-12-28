@@ -276,6 +276,8 @@ pub enum Clause {
     For(For),
     /// Bang clause: `!Adt::Variant(...)` creates/interns an ADT subfact during rule evaluation.
     Bang(Expr),
+    /// Bare ADT subfact clause (Slog-ish): `DoLength::Call(x)` used as a body clause.
+    Adt(Expr),
 }
 
 impl Parse for Clause {
@@ -300,6 +302,26 @@ impl Parse for Clause {
                         let _bang: Token![!] = input.parse()?;
                         let expr = parse_adt_constructor_expr(input)?;
                         return Ok(Clause::Bang(expr));
+                    }
+                }
+            }
+
+            // Slog-ish: allow bare ADT subfact clause like `DoLength::Call(list_id)` (or unit variant `DoLength::Nil`)
+            // without wrapping it as `DoLength(DoLength::Call(list_id))`.
+            // We detect it as a 2-segment path `Adt::Variant` and parse it as an ADT constructor expression.
+            let fork = input.fork();
+            if let Ok(path) = fork.parse::<Path>() {
+                if path.segments.len() == 2 {
+                    if path.segments[0]
+                        .ident
+                        .to_string()
+                        .chars()
+                        .next()
+                        .map(|c| c.is_uppercase())
+                        .unwrap_or(false)
+                    {
+                        let expr = parse_adt_constructor_expr(input)?;
+                        return Ok(Clause::Adt(expr));
                     }
                 }
             }

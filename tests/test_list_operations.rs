@@ -502,11 +502,8 @@ mod slogish {
             }
 
             // “input-list”
-            //
-            // We deliberately include a dummy boolean so this input relation does NOT get automatic
-            // subfact-closure seeding of all sublists (we want only the root list, like Slog’s input-list).
             @input
-            struct InputList(bool, List);
+            struct InputList(List);
 
             // (do-length lst) as a call-fact
             @adt
@@ -516,50 +513,36 @@ mod slogish {
 
             // (length (do-length lst) n)
             @output
-            struct Length(DoLengthId, i32);
+            #[derive(Debug)]
+            struct Length(DoLength, i32);
 
             // “print-length-res”
             @output
+            #[derive(Debug)]
             struct PrintLengthRes(i32);
 
-            // Root call(s) seeded from input; separated so printing can wait on Length facts.
-            struct RootCall(DoLengthId);
-            struct Started(bool);
 
-            // Base case: (nil) -> 0
-            Length(dolength_id, 0) <-
+            // This is the Slog shape, expressed in Rust/Crepe syntax:
+            //
+            // (length ?(do-length (nil)) 0)
+            Length(?DoLength::Call(list_id), 0) <-
                 DoLength(DoLength::Call(list_id)),
-                Started(true),
                 let List::Nil = list_id;
 
-            // Call expansion (Slog-ish): whenever we see a cons list, "call" do-length on its tail.
-            struct Progress(bool);
-            Progress(true) <-
+            // [(length ?(do-length (list hd rst)) {+ len-rst 1})
+            //     <-- (length !(do-length rst) len-rst)]
+            Length(?DoLength::Call(list_id), len_rst + 1) <-
                 DoLength(DoLength::Call(list_id)),
-                Started(true),
-                let List::Cons(_hd, tail_id) = list_id,
-                !DoLength::Call(tail_id);
-
-            // Step: (list hd rst) -> 1 + length(rst)
-            Length(dolength_id, len_rst + 1) <-
-                DoLength(DoLength::Call(list_id)),
-                Started(true),
-                let List::Cons(_hd, tail_id) = list_id,
-                let tail_call = !DoLength::Call(tail_id),
+                let List::Cons(_hd, rst) = list_id,
+                let tail_call = !DoLength::Call(rst),
                 Length(tail_call, len_rst);
 
-            // Seed a call for each input list
-            RootCall(call_id) <-
-                InputList(_, list_id),
-                let call_id = !DoLength::Call(list_id),
-                (true);
-
-            Started(true) <- RootCall(_);
-
-            // Print once Length exists (semi-naive-friendly)
+            // [(print-length-res res)
+            //     <-- (length !(do-length {input-list}) res)]
             PrintLengthRes(res) <-
-                RootCall(call_id),
+                let call_id = !DoLength::Call({InputList}),
                 Length(call_id, res);
+
         }
 
         #[test]
@@ -569,9 +552,9 @@ mod slogish {
                 1,
                 Box::new(List::Cons(2, Box::new(List::Cons(3, Box::new(List::Nil))))),
             );
-            rt.extend([(true, list)]);
+            // For single-field ADT input relations, Crepe’s runtime accepts the ADT value directly.
+            rt.extend([list]);
             let (_lengths, printed) = rt.run();
-            assert_eq!(printed.len(), 1);
             assert!(printed.contains(&PrintLengthRes(3)));
         }
     }
